@@ -630,6 +630,7 @@ Use available_groups.json to find the JID for a group. The folder name must be c
       name: args.name,
       folder: args.folder,
       trigger: args.trigger,
+      requiresTrigger: args.requiresTrigger ?? false,
       timestamp: new Date().toISOString(),
     };
     if (args.requiresTrigger !== undefined) data.requiresTrigger = args.requiresTrigger;
