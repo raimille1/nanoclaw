@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { logger } from './logger.js';
+import { processAudio } from './audio.js';
 
 export interface ProcessedVideo {
   content: string;
@@ -41,19 +42,77 @@ function probeDuration(filePath: string): number | null {
   }
 }
 
+const FRAME_COUNT = 8;
+
+function extractAudio(videoPath: string, outPath: string): boolean {
+  try {
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i', videoPath,
+        '-vn',
+        '-ac', '1',
+        '-ar', '16000',
+        '-b:a', '32k',
+        outPath,
+      ],
+      { timeout: 120_000, stdio: 'ignore' },
+    );
+    return fs.existsSync(outPath) && fs.statSync(outPath).size > 0;
+  } catch (err) {
+    logger.warn({ videoPath, err }, 'Video audio extraction failed');
+    return false;
+  }
+}
+
+function extractFrames(
+  videoPath: string,
+  duration: number,
+  framesDir: string,
+): string[] {
+  fs.mkdirSync(framesDir, { recursive: true });
+  const out: string[] = [];
+  const step = duration / FRAME_COUNT;
+  for (let i = 0; i < FRAME_COUNT; i++) {
+    const ts = Math.max(0, step * i);
+    const frameName = `frame-${String(i + 1).padStart(2, '0')}.jpg`;
+    const framePath = path.join(framesDir, frameName);
+    try {
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss', ts.toFixed(2),
+          '-i', videoPath,
+          '-frames:v', '1',
+          '-vf', 'scale=1024:-1',
+          '-q:v', '3',
+          framePath,
+        ],
+        { timeout: 30_000, stdio: 'ignore' },
+      );
+      if (fs.existsSync(framePath)) out.push(framePath);
+    } catch (err) {
+      logger.warn({ videoPath, frame: i + 1, err }, 'Frame extraction failed');
+    }
+  }
+  return out;
+}
+
 function saveVideo(
   buffer: Buffer,
   groupDir: string,
   ext: string,
-): { filePath: string; _videoId: string; relativePath: string } {
+): { filePath: string; videoId: string; relativePath: string } {
   const videoDir = path.join(groupDir, 'videos');
   fs.mkdirSync(videoDir, { recursive: true });
   const safeExt = ext.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'mp4';
-  const _videoId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const filename = `${_videoId}.${safeExt}`;
+  const videoId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const filename = `${videoId}.${safeExt}`;
   const filePath = path.join(videoDir, filename);
   fs.writeFileSync(filePath, buffer);
-  return { filePath, _videoId, relativePath: `videos/${filename}` };
+  return { filePath, videoId, relativePath: `videos/${filename}` };
 }
 
 export async function processVideo(
@@ -73,7 +132,7 @@ export async function processVideo(
     };
   }
 
-  const { filePath, relativePath } = saveVideo(buffer, groupDir, ext);
+  const { filePath, videoId, relativePath } = saveVideo(buffer, groupDir, ext);
 
   const duration = probeDuration(filePath);
   if (duration !== null && duration > MAX_DURATION_SEC) {
@@ -84,9 +143,45 @@ export async function processVideo(
     };
   }
 
-  // Full audio + frame pipeline is added in Task 3.
+  const effectiveDuration = duration ?? 1;
+
+  // Transcript
+  let transcriptLine = '[Transcript: unavailable]';
+  const audioPath = path.join(path.dirname(filePath), `${videoId}.mp3`);
+  if (extractAudio(filePath, audioPath)) {
+    try {
+      const audioBuffer = fs.readFileSync(audioPath);
+      const audioResult = await processAudio(audioBuffer, groupDir, 'mp3');
+      if (audioResult?.content.startsWith('[Voice: ')) {
+        const transcript = audioResult.content.slice('[Voice: '.length, -1);
+        transcriptLine = `[Transcript: ${transcript}]`;
+      }
+    } finally {
+      try { fs.unlinkSync(audioPath); } catch { /* ignore */ }
+    }
+  }
+
+  // Frames
+  const framesDir = path.join(groupDir, 'videos', 'frames', videoId);
+  const framePaths = extractFrames(filePath, effectiveDuration, framesDir);
+
+  // Always emit FRAME_COUNT lines for a stable shape; use expected filename
+  // when a particular frame failed to extract.
+  const lines: string[] = [
+    `[Video: ${relativePath}]${trailingCaption}`.trimEnd(),
+    transcriptLine,
+  ];
+  for (let i = 0; i < FRAME_COUNT; i++) {
+    const p = framePaths[i];
+    if (p) {
+      lines.push(`[Image: videos/frames/${videoId}/${path.basename(p)}]`);
+    } else {
+      lines.push(`[Image: videos/frames/${videoId}/frame-${String(i + 1).padStart(2, '0')}.jpg]`);
+    }
+  }
+
   return {
-    content: `[Video: ${relativePath}]${trailingCaption}`.trimEnd(),
+    content: lines.join('\n'),
     relativePath,
   };
 }

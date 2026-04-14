@@ -7,7 +7,7 @@ import os from 'os';
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
-  return { ...actual };
+  return { ...actual, execFileSync: vi.fn(actual.execFileSync) };
 });
 
 describe('extractVideoLinks', () => {
@@ -122,12 +122,98 @@ describe('processVideo — size/duration guardrails', () => {
     const result = await processVideo(small, tmpDir, '', '../../../etc/evil');
     // Saved file must stay inside videos/
     const videoDir = path.join(tmpDir, 'videos');
-    const files = fsModule.readdirSync(videoDir);
+    const entries = fsModule.readdirSync(videoDir, { withFileTypes: true });
+    const files = entries.filter((e) => e.isFile()).map((e) => e.name);
     expect(files.length).toBe(1);
     expect(files[0]).not.toContain('..');
     expect(files[0]).not.toContain('/');
     // relativePath in result must also stay inside videos/
     expect(result!.relativePath.startsWith('videos/')).toBe(true);
     expect(result!.relativePath).not.toContain('..');
+  });
+});
+
+describe('processVideo — full pipeline', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fsModule.mkdtempSync(path.join(os.tmpdir(), 'video-test-'));
+  });
+
+  afterEach(() => {
+    fsModule.rmSync(tmpDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it('returns [Video] + 8 [Image: ...] frame references on success', async () => {
+    const buffer = Buffer.from('fake video');
+    vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {
+      if (cmd === 'ffprobe') return Buffer.from('30.0\n');
+      if (cmd === 'ffmpeg') {
+        const argList = args as string[];
+        const out = argList.find((a) => a.endsWith('.jpg') || a.endsWith('.mp3'));
+        if (out) fsModule.writeFileSync(out, Buffer.from('fake'));
+        return Buffer.from('');
+      }
+      return Buffer.from('');
+    }) as any);
+
+    delete process.env.OPENAI_API_KEY;
+
+    const result = await processVideo(buffer, tmpDir, 'ad clip');
+    expect(result).not.toBeNull();
+    expect(result!.content).toContain('[Video: videos/');
+    expect(result!.content).toContain('ad clip');
+    expect(result!.content).toContain('[Transcript: unavailable]');
+    const frameMatches = result!.content.match(/\[Image: videos\/frames\/[^\]]+\]/g);
+    expect(frameMatches?.length).toBe(8);
+  });
+
+  it('falls back to frames-only when audio extraction fails', async () => {
+    const buffer = Buffer.from('fake video');
+    vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {
+      if (cmd === 'ffprobe') return Buffer.from('20.0\n');
+      if (cmd === 'ffmpeg') {
+        const argList = args as string[];
+        if (argList.some((a) => a.endsWith('.mp3'))) {
+          throw new Error('audio extract failed');
+        }
+        const out = argList.find((a) => a.endsWith('.jpg'));
+        if (out) fsModule.writeFileSync(out, Buffer.from('fake'));
+        return Buffer.from('');
+      }
+      return Buffer.from('');
+    }) as any);
+    delete process.env.OPENAI_API_KEY;
+
+    const result = await processVideo(buffer, tmpDir, '');
+    expect(result!.content).toContain('[Transcript: unavailable]');
+    expect(result!.content.match(/\[Image: videos\/frames\//g)?.length).toBe(8);
+  });
+
+  it('always emits 8 frame references even when frame extraction partially fails', async () => {
+    const buffer = Buffer.from('fake video');
+    let frameCount = 0;
+    vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {
+      if (cmd === 'ffprobe') return Buffer.from('40.0\n');
+      if (cmd === 'ffmpeg') {
+        const argList = args as string[];
+        const out = argList.find((a) => a.endsWith('.jpg'));
+        if (out) {
+          frameCount++;
+          // Fail frames 3, 5, 7 — still expect 8 lines in output
+          if ([3, 5, 7].includes(frameCount)) throw new Error('frame failed');
+          fsModule.writeFileSync(out, Buffer.from('fake'));
+        }
+        const audioOut = argList.find((a) => a.endsWith('.mp3'));
+        if (audioOut) fsModule.writeFileSync(audioOut, Buffer.from('fake'));
+        return Buffer.from('');
+      }
+      return Buffer.from('');
+    }) as any);
+    delete process.env.OPENAI_API_KEY;
+
+    const result = await processVideo(buffer, tmpDir, '');
+    expect(result!.content.match(/\[Image: videos\/frames\//g)?.length).toBe(8);
   });
 });
