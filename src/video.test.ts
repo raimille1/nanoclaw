@@ -1,5 +1,14 @@
-import { describe, it, expect } from 'vitest';
-import { extractVideoLinks } from './video.js';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { extractVideoLinks, processVideo } from './video.js';
+import * as child_process from 'child_process';
+import fsModule from 'fs';
+import path from 'path';
+import os from 'os';
+
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual };
+});
 
 describe('extractVideoLinks', () => {
   it('finds YouTube watch URLs', () => {
@@ -47,5 +56,47 @@ describe('extractVideoLinks', () => {
   it('strips trailing punctuation from URLs', () => {
     expect(extractVideoLinks('Watch https://youtu.be/abc123.')).toEqual(['https://youtu.be/abc123']);
     expect(extractVideoLinks('See https://youtu.be/abc123, cool')).toEqual(['https://youtu.be/abc123']);
+  });
+});
+
+describe('processVideo — size/duration guardrails', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fsModule.mkdtempSync(path.join(os.tmpdir(), 'video-test-'));
+  });
+
+  afterEach(() => {
+    fsModule.rmSync(tmpDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it('returns oversize placeholder when buffer > 50MB', async () => {
+    const big = Buffer.alloc(51 * 1024 * 1024);
+    const result = await processVideo(big, tmpDir, '');
+    expect(result?.content).toContain('[Video: too large');
+    expect(result?.content).toContain('max 50MB/10min');
+  });
+
+  it('returns oversize placeholder when duration > 600s', async () => {
+    const small = Buffer.from('fake mp4 bytes');
+    // Mock ffprobe to return 700 seconds
+    vi.spyOn(child_process, 'execFileSync').mockImplementation(((cmd: any) => {
+      if (cmd === 'ffprobe') return Buffer.from('700.0\n');
+      return Buffer.from('');
+    }) as any);
+    const result = await processVideo(small, tmpDir, '');
+    expect(result?.content).toContain('[Video: too large');
+  });
+
+  it('returns null on empty buffer', async () => {
+    const result = await processVideo(Buffer.alloc(0), tmpDir, '');
+    expect(result).toBeNull();
+  });
+
+  it('appends caption when provided on oversize reject', async () => {
+    const big = Buffer.alloc(51 * 1024 * 1024);
+    const result = await processVideo(big, tmpDir, 'my ad');
+    expect(result?.content).toContain('my ad');
   });
 });
