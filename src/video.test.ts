@@ -169,6 +169,24 @@ describe('processVideo — full pipeline', () => {
     expect(frameMatches?.length).toBe(8);
   });
 
+  it('marks transcript when ffprobe fails', async () => {
+    const buffer = Buffer.from('fake video');
+    vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {
+      if (cmd === 'ffprobe') throw new Error('ffprobe missing');
+      if (cmd === 'ffmpeg') {
+        const argList = args as string[];
+        const out = argList.find((a) => a.endsWith('.jpg') || a.endsWith('.mp3'));
+        if (out) fsModule.writeFileSync(out, Buffer.from('fake'));
+        return Buffer.from('');
+      }
+      return Buffer.from('');
+    }) as any);
+    delete process.env.OPENAI_API_KEY;
+
+    const result = await processVideo(buffer, tmpDir, '');
+    expect(result!.content).toContain('[Transcript: unavailable — could not read duration]');
+  });
+
   it('falls back to frames-only when audio extraction fails', async () => {
     const buffer = Buffer.from('fake video');
     vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {

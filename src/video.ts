@@ -143,13 +143,19 @@ export async function processVideo(
     };
   }
 
-  const effectiveDuration = duration ?? 1;
-
   // Transcript
   let transcriptLine = '[Transcript: unavailable]';
+
+  let effectiveDuration = duration ?? 0;
+  if (duration === null) {
+    logger.warn({ filePath }, 'ffprobe unavailable — frames will cluster at start');
+    effectiveDuration = 0;
+    transcriptLine = '[Transcript: unavailable — could not read duration]';
+  }
+
   const audioPath = path.join(path.dirname(filePath), `${videoId}.mp3`);
-  if (extractAudio(filePath, audioPath)) {
-    try {
+  try {
+    if (extractAudio(filePath, audioPath)) {
       const audioBuffer = fs.readFileSync(audioPath);
       const audioResult = await processAudio(audioBuffer, groupDir, 'mp3');
       if (audioResult) {
@@ -157,15 +163,14 @@ export async function processVideo(
           const transcript = audioResult.content.slice('[Voice: '.length, -1);
           transcriptLine = `[Transcript: ${transcript}]`;
         }
-        // Clean up the persistent copy processAudio wrote to attachments/
         try {
           const savedPath = path.join(groupDir, audioResult.relativePath);
           if (fs.existsSync(savedPath)) fs.unlinkSync(savedPath);
         } catch { /* ignore */ }
       }
-    } finally {
-      try { fs.unlinkSync(audioPath); } catch { /* ignore */ }
     }
+  } finally {
+    try { if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath); } catch { /* ignore */ }
   }
 
   // Frames

@@ -67,13 +67,16 @@ async function runWatchVideo(url: string): Promise<WatchVideoResult> {
         .readdirSync(framesDir)
         .filter((f) => f.endsWith('.jpg'))
         .map((f) => path.join(framesDir, f));
-      return {
-        ok: true,
-        title: meta.title,
-        duration: meta.duration,
-        transcript: fs.readFileSync(transcriptPath, 'utf-8'),
-        frames,
-      };
+      if (frames.length > 0) {
+        return {
+          ok: true,
+          title: meta.title,
+          duration: meta.duration,
+          transcript: fs.readFileSync(transcriptPath, 'utf-8'),
+          frames,
+        };
+      }
+      // Otherwise fall through and re-run the pipeline
     } catch {
       // Fall through to re-download on cache read failure
     }
