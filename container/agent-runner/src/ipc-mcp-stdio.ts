@@ -10,6 +10,8 @@ import { z } from 'zod';
 import fs from 'fs';
 import path from 'path';
 import { CronExpressionParser } from 'cron-parser';
+import crypto from 'crypto';
+import { execFileSync } from 'child_process';
 
 const IPC_DIR = '/workspace/ipc';
 const MESSAGES_DIR = path.join(IPC_DIR, 'messages');
@@ -32,6 +34,204 @@ function writeIpcFile(dir: string, data: object): string {
   fs.renameSync(tempPath, filepath);
 
   return filename;
+}
+
+const VIDEO_CACHE_DIR = '/workspace/videos/cache';
+const VIDEO_MAX_BYTES = 50 * 1024 * 1024;
+const VIDEO_MAX_DURATION_SEC = 600;
+const VIDEO_FRAME_COUNT = 8;
+
+function hashUrl(url: string): string {
+  return crypto.createHash('sha1').update(url).digest('hex').slice(0, 12);
+}
+
+type WatchVideoResult =
+  | { ok: true; title: string; duration: number; transcript: string; frames: string[] }
+  | { ok: false; error: string };
+
+async function runWatchVideo(url: string): Promise<WatchVideoResult> {
+  const id = hashUrl(url);
+  const dir = path.join(VIDEO_CACHE_DIR, id);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const videoPath = path.join(dir, 'video.mp4');
+  const transcriptPath = path.join(dir, 'transcript.txt');
+  const framesDir = path.join(dir, 'frames');
+  const metaPath = path.join(dir, 'meta.json');
+
+  // Return cached result if complete
+  if (fs.existsSync(metaPath) && fs.existsSync(transcriptPath) && fs.existsSync(framesDir)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+      const frames = fs
+        .readdirSync(framesDir)
+        .filter((f) => f.endsWith('.jpg'))
+        .map((f) => path.join(framesDir, f));
+      return {
+        ok: true,
+        title: meta.title,
+        duration: meta.duration,
+        transcript: fs.readFileSync(transcriptPath, 'utf-8'),
+        frames,
+      };
+    } catch {
+      // Fall through to re-download on cache read failure
+    }
+  }
+
+  // Download
+  try {
+    execFileSync(
+      'yt-dlp',
+      [
+        '-f', 'best[filesize<50M]/best',
+        '--max-filesize', '50M',
+        '--match-filter', 'duration<=600',
+        '--no-playlist',
+        '-o', videoPath,
+        url,
+      ],
+      { timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+  } catch (err: any) {
+    return { ok: false, error: `yt-dlp failed: ${err?.message || err}` };
+  }
+  if (!fs.existsSync(videoPath)) {
+    return { ok: false, error: 'yt-dlp produced no file (likely too large or too long)' };
+  }
+
+  // Size check (belt-and-suspenders)
+  const stat = fs.statSync(videoPath);
+  if (stat.size > VIDEO_MAX_BYTES) {
+    fs.unlinkSync(videoPath);
+    return { ok: false, error: 'Video exceeds 50MB limit' };
+  }
+
+  // Duration
+  let duration = 0;
+  try {
+    const out = execFileSync(
+      'ffprobe',
+      [
+        '-v', 'error',
+        '-show_entries', 'format=duration',
+        '-of', 'default=noprint_wrappers=1:nokey=1',
+        videoPath,
+      ],
+      { timeout: 15_000 },
+    )
+      .toString()
+      .trim();
+    duration = parseFloat(out);
+    if (!Number.isFinite(duration)) duration = 0;
+  } catch {
+    duration = 0;
+  }
+  if (duration > VIDEO_MAX_DURATION_SEC) {
+    return { ok: false, error: 'Video exceeds 10 minute limit' };
+  }
+
+  // Title (best-effort; yt-dlp --print title is a separate invocation)
+  let title = url;
+  try {
+    const out = execFileSync('yt-dlp', ['--print', 'title', '--skip-download', url], {
+      timeout: 30_000,
+    })
+      .toString()
+      .trim();
+    if (out) title = out;
+  } catch {
+    /* keep default */
+  }
+
+  // Audio → Whisper
+  let transcript = '';
+  const audioPath = path.join(dir, 'audio.mp3');
+  try {
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i', videoPath,
+        '-vn',
+        '-ac', '1',
+        '-ar', '16000',
+        '-b:a', '32k',
+        audioPath,
+      ],
+      { timeout: 120_000, stdio: 'ignore' },
+    );
+    const apiKey = process.env.OPENAI_API_KEY || '';
+    if (apiKey && fs.existsSync(audioPath)) {
+      const buffer = fs.readFileSync(audioPath);
+      const boundary = `----NanoClawBoundary${Date.now()}`;
+      const parts: Buffer[] = [];
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n`,
+        ),
+      );
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.mp3"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+        ),
+      );
+      parts.push(buffer);
+      parts.push(Buffer.from('\r\n'));
+      parts.push(Buffer.from(`--${boundary}--\r\n`));
+      const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        },
+        body: Buffer.concat(parts),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { text?: string };
+        transcript = data.text?.trim() || '';
+      }
+    }
+  } catch {
+    /* transcript optional */
+  } finally {
+    try {
+      if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath);
+    } catch {
+      /* ignore */
+    }
+  }
+  fs.writeFileSync(transcriptPath, transcript);
+
+  // Frames
+  fs.mkdirSync(framesDir, { recursive: true });
+  const frames: string[] = [];
+  const step = duration > 0 ? duration / VIDEO_FRAME_COUNT : 0;
+  for (let i = 0; i < VIDEO_FRAME_COUNT; i++) {
+    const ts = step * i;
+    const framePath = path.join(framesDir, `frame-${String(i + 1).padStart(2, '0')}.jpg`);
+    try {
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss', ts.toFixed(2),
+          '-i', videoPath,
+          '-frames:v', '1',
+          '-vf', 'scale=1024:-1',
+          '-q:v', '3',
+          framePath,
+        ],
+        { timeout: 30_000, stdio: 'ignore' },
+      );
+      if (fs.existsSync(framePath)) frames.push(framePath);
+    } catch {
+      /* frame optional */
+    }
+  }
+
+  fs.writeFileSync(metaPath, JSON.stringify({ title, duration }));
+  return { ok: true, title, duration, transcript, frames };
 }
 
 const server = new McpServer({
@@ -128,6 +328,37 @@ server.tool(
     writeIpcFile(MESSAGES_DIR, data);
 
     return { content: [{ type: 'text' as const, text: 'Document queued for delivery.' }] };
+  },
+);
+
+server.tool(
+  'watch_video',
+  "Download and analyze a video from a URL (YouTube, Vimeo, TikTok, Instagram Reels, or any direct video link). Returns a transcript and 8 sampled frame paths. Use this when the user shares a video link and you need to understand what the video is about. The video is capped at 50 MB / 10 minutes. Results are cached per URL inside the container.",
+  {
+    url: z.string().describe('The video URL to download and analyze'),
+  },
+  async (args) => {
+    const result = await runWatchVideo(args.url);
+    if (!result.ok) {
+      return {
+        content: [{ type: 'text' as const, text: `watch_video error: ${result.error}` }],
+      };
+    }
+    const lines = [
+      `Title: ${result.title}`,
+      `Duration: ${result.duration.toFixed(1)}s`,
+      '',
+      'Transcript:',
+      result.transcript || '(no transcript — Whisper unavailable)',
+      '',
+      `Frames (${result.frames.length}):`,
+      ...result.frames.map((p) => `- ${p}`),
+      '',
+      'To view the frames, use the Read tool on each frame path above.',
+    ];
+    return {
+      content: [{ type: 'text' as const, text: lines.join('\n') }],
+    };
   },
 );
 
