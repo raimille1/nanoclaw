@@ -25,7 +25,7 @@ export function extractVideoLinks(text: string): string[] {
     pattern.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(text)) !== null) {
-      found.add(match[0]);
+      found.add(match[0].replace(/[.,)\]>]+$/, ''));
     }
   }
   return Array.from(found);

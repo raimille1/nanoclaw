@@ -43,4 +43,9 @@ describe('extractVideoLinks', () => {
   it('returns empty array for empty or null-ish input', () => {
     expect(extractVideoLinks('')).toEqual([]);
   });
+
+  it('strips trailing punctuation from URLs', () => {
+    expect(extractVideoLinks('Watch https://youtu.be/abc123.')).toEqual(['https://youtu.be/abc123']);
+    expect(extractVideoLinks('See https://youtu.be/abc123, cool')).toEqual(['https://youtu.be/abc123']);
+  });
 });
