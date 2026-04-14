@@ -113,6 +113,23 @@ function createSchema(database: Database.Database): void {
     /* column already exists */
   }
 
+  // Add token_usage table if it doesn't exist
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS token_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_folder TEXT NOT NULL,
+        chat_jid TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        timestamp TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_token_usage_timestamp ON token_usage(timestamp);
+    `);
+  } catch {
+    /* table already exists */
+  }
+
   // Add is_main column if it doesn't exist (migration for existing DBs)
   try {
     database.exec(
@@ -739,4 +756,35 @@ function migrateJsonState(): void {
       }
     }
   }
+}
+
+// --- Token usage tracking ---
+
+export function recordTokenUsage(
+  groupFolder: string,
+  chatJid: string,
+  usage: { inputTokens: number; outputTokens: number },
+): void {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO token_usage (group_folder, chat_jid, input_tokens, output_tokens, timestamp)
+     VALUES (?, ?, ?, ?, ?)`,
+  ).run(groupFolder, chatJid, usage.inputTokens, usage.outputTokens, now);
+}
+
+/**
+ * Returns total tokens used in the current calendar month (UTC).
+ */
+export function getMonthlyTokenUsage(): number {
+  const now = new Date();
+  const monthStart = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
+  ).toISOString();
+  const row = db
+    .prepare(
+      `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
+       FROM token_usage WHERE timestamp >= ?`,
+    )
+    .get(monthStart) as { total: number };
+  return row.total;
 }

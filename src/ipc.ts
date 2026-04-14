@@ -6,12 +6,30 @@ import { CronExpressionParser } from 'cron-parser';
 import { DATA_DIR, IPC_POLL_INTERVAL, TIMEZONE } from './config.js';
 import { AvailableGroup } from './container-runner.js';
 import { createTask, deleteTask, getTaskById, updateTask } from './db.js';
-import { isValidGroupFolder } from './group-folder.js';
+import { isValidGroupFolder, resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
 import { RegisteredGroup } from './types.js';
 
 export interface IpcDeps {
   sendMessage: (jid: string, text: string) => Promise<void>;
+  sendImage: (
+    jid: string,
+    filePath: string,
+    caption?: string,
+    threadId?: string,
+  ) => Promise<void>;
+  sendAudio: (
+    jid: string,
+    filePath: string,
+    caption?: string,
+    threadId?: string,
+  ) => Promise<void>;
+  sendDocument: (
+    jid: string,
+    filePath: string,
+    caption?: string,
+    threadId?: string,
+  ) => Promise<void>;
   registeredGroups: () => Record<string, RegisteredGroup>;
   registerGroup: (jid: string, group: RegisteredGroup) => void;
   syncGroups: (force: boolean) => Promise<void>;
@@ -23,6 +41,7 @@ export interface IpcDeps {
     registeredJids: Set<string>,
   ) => void;
   onTasksChanged: () => void;
+  gmailReauth: (notifyJid: string) => Promise<void>;
 }
 
 let ipcWatcherRunning = false;
@@ -90,6 +109,126 @@ export function startIpcWatcher(deps: IpcDeps): void {
                   logger.warn(
                     { chatJid: data.chatJid, sourceGroup },
                     'Unauthorized IPC message attempt blocked',
+                  );
+                }
+              } else if (
+                data.type === 'image' &&
+                data.chatJid &&
+                data.filePath &&
+                data.groupFolder
+              ) {
+                const targetGroup = registeredGroups[data.chatJid];
+                if (
+                  isMain ||
+                  (targetGroup && targetGroup.folder === sourceGroup)
+                ) {
+                  try {
+                    const groupDir = resolveGroupFolderPath(data.groupFolder);
+                    const absolutePath = path.join(groupDir, data.filePath);
+                    await deps.sendImage(
+                      data.chatJid,
+                      absolutePath,
+                      data.caption,
+                      data.threadId,
+                    );
+                    logger.info(
+                      {
+                        chatJid: data.chatJid,
+                        filePath: data.filePath,
+                        sourceGroup,
+                      },
+                      'IPC image sent',
+                    );
+                  } catch (err) {
+                    logger.error(
+                      { chatJid: data.chatJid, err },
+                      'Failed to send IPC image',
+                    );
+                  }
+                } else {
+                  logger.warn(
+                    { chatJid: data.chatJid, sourceGroup },
+                    'Unauthorized IPC image attempt blocked',
+                  );
+                }
+              } else if (
+                data.type === 'audio' &&
+                data.chatJid &&
+                data.filePath &&
+                data.groupFolder
+              ) {
+                const targetGroup = registeredGroups[data.chatJid];
+                if (
+                  isMain ||
+                  (targetGroup && targetGroup.folder === sourceGroup)
+                ) {
+                  try {
+                    const groupDir = resolveGroupFolderPath(data.groupFolder);
+                    const absolutePath = path.join(groupDir, data.filePath);
+                    await deps.sendAudio(
+                      data.chatJid,
+                      absolutePath,
+                      data.caption,
+                      data.threadId,
+                    );
+                    logger.info(
+                      {
+                        chatJid: data.chatJid,
+                        filePath: data.filePath,
+                        sourceGroup,
+                      },
+                      'IPC audio sent',
+                    );
+                  } catch (err) {
+                    logger.error(
+                      { chatJid: data.chatJid, err },
+                      'Failed to send IPC audio',
+                    );
+                  }
+                } else {
+                  logger.warn(
+                    { chatJid: data.chatJid, sourceGroup },
+                    'Unauthorized IPC audio attempt blocked',
+                  );
+                }
+              } else if (
+                data.type === 'document' &&
+                data.chatJid &&
+                data.filePath &&
+                data.groupFolder
+              ) {
+                const targetGroup = registeredGroups[data.chatJid];
+                if (
+                  isMain ||
+                  (targetGroup && targetGroup.folder === sourceGroup)
+                ) {
+                  try {
+                    const groupDir = resolveGroupFolderPath(data.groupFolder);
+                    const absolutePath = path.join(groupDir, data.filePath);
+                    await deps.sendDocument(
+                      data.chatJid,
+                      absolutePath,
+                      data.caption,
+                      data.threadId,
+                    );
+                    logger.info(
+                      {
+                        chatJid: data.chatJid,
+                        filePath: data.filePath,
+                        sourceGroup,
+                      },
+                      'IPC document sent',
+                    );
+                  } catch (err) {
+                    logger.error(
+                      { chatJid: data.chatJid, err },
+                      'Failed to send IPC document',
+                    );
+                  }
+                } else {
+                  logger.warn(
+                    { chatJid: data.chatJid, sourceGroup },
+                    'Unauthorized IPC document attempt blocked',
                   );
                 }
               }
@@ -424,6 +563,23 @@ export async function processTaskIpc(
       }
       break;
 
+    case 'gmail_reauth': {
+      const notifyJid =
+        data.chatJid ||
+        Object.keys(registeredGroups).find(
+          (jid) => registeredGroups[jid].isMain,
+        );
+      if (notifyJid) {
+        logger.info({ sourceGroup }, 'Gmail re-auth requested via IPC');
+        deps.gmailReauth(notifyJid).catch((err) => {
+          logger.error({ err }, 'Gmail re-auth failed');
+        });
+      } else {
+        logger.warn('Gmail re-auth requested but no JID to notify');
+      }
+      break;
+    }
+
     case 'register_group':
       // Only main group can register new groups
       if (!isMain) {
@@ -441,9 +597,9 @@ export async function processTaskIpc(
           );
           break;
         }
-        // Defense in depth: agent cannot set isMain via IPC.                                                                                                                                    
-        // Preserve isMain from the existing registration so IPC config                                                                                                                          
-        // updates (e.g. adding additionalMounts) don't strip the flag.                                                                                                                          
+        // Defense in depth: agent cannot set isMain via IPC.
+        // Preserve isMain from the existing registration so IPC config
+        // updates (e.g. adding additionalMounts) don't strip the flag.
         const existingGroup = registeredGroups[data.jid];
         deps.registerGroup(data.jid, {
           name: data.name,

@@ -63,6 +63,75 @@ server.tool(
 );
 
 server.tool(
+  'send_image',
+  "Send an image file to the user. The file must already exist on disk (inside /workspace/group/). Provide the path relative to /workspace/group/ (e.g. 'output/result.jpg'). Optionally add a caption.",
+  {
+    file_path: z.string().describe("Path to the image file, relative to /workspace/group/ (e.g. 'output/result.jpg')"),
+    caption: z.string().optional().describe('Optional caption to send with the image'),
+  },
+  async (args) => {
+    const data: Record<string, string | undefined> = {
+      type: 'image',
+      chatJid,
+      filePath: args.file_path,
+      caption: args.caption || undefined,
+      groupFolder,
+      timestamp: new Date().toISOString(),
+    };
+
+    writeIpcFile(MESSAGES_DIR, data);
+
+    return { content: [{ type: 'text' as const, text: 'Image queued for delivery.' }] };
+  },
+);
+
+server.tool(
+  'send_audio',
+  "Send an audio file (voice note) to the user. The file must already exist on disk (inside /workspace/group/). Provide the path relative to /workspace/group/ (e.g. 'output/response.ogg'). Supported formats: ogg, mp3, wav, m4a, opus.",
+  {
+    file_path: z.string().describe("Path to the audio file, relative to /workspace/group/ (e.g. 'output/response.ogg')"),
+    caption: z.string().optional().describe('Optional caption to send with the audio'),
+  },
+  async (args) => {
+    const data: Record<string, string | undefined> = {
+      type: 'audio',
+      chatJid,
+      filePath: args.file_path,
+      caption: args.caption || undefined,
+      groupFolder,
+      timestamp: new Date().toISOString(),
+    };
+
+    writeIpcFile(MESSAGES_DIR, data);
+
+    return { content: [{ type: 'text' as const, text: 'Audio queued for delivery.' }] };
+  },
+);
+
+server.tool(
+  'send_document',
+  "Send a document file (PDF, spreadsheet, etc.) to the user. The file must already exist on disk (inside /workspace/group/). Provide the path relative to /workspace/group/ (e.g. 'output/report.pdf'). Any file type is supported.",
+  {
+    file_path: z.string().describe("Path to the document file, relative to /workspace/group/ (e.g. 'output/report.pdf')"),
+    caption: z.string().optional().describe('Optional caption to send with the document'),
+  },
+  async (args) => {
+    const data: Record<string, string | undefined> = {
+      type: 'document',
+      chatJid,
+      filePath: args.file_path,
+      caption: args.caption || undefined,
+      groupFolder,
+      timestamp: new Date().toISOString(),
+    };
+
+    writeIpcFile(MESSAGES_DIR, data);
+
+    return { content: [{ type: 'text' as const, text: 'Document queued for delivery.' }] };
+  },
+);
+
+server.tool(
   'schedule_task',
   `Schedule a recurring or one-time task. The task will run as a full agent with access to all tools. Returns the task ID for future reference. To modify an existing task, use update_task instead.
 
@@ -311,6 +380,7 @@ Use available_groups.json to find the JID for a group. The folder name must be c
     name: z.string().describe('Display name for the group'),
     folder: z.string().describe('Channel-prefixed folder name (e.g., "whatsapp_family-chat", "telegram_dev-team")'),
     trigger: z.string().describe('Trigger word (e.g., "@Andy")'),
+    requiresTrigger: z.boolean().optional().describe('If false, the agent responds to all messages without needing the trigger word. Defaults to true.'),
   },
   async (args) => {
     if (!isMain) {
@@ -320,7 +390,7 @@ Use available_groups.json to find the JID for a group. The folder name must be c
       };
     }
 
-    const data = {
+    const data: Record<string, unknown> = {
       type: 'register_group',
       jid: args.jid,
       name: args.name,
@@ -328,11 +398,33 @@ Use available_groups.json to find the JID for a group. The folder name must be c
       trigger: args.trigger,
       timestamp: new Date().toISOString(),
     };
+    if (args.requiresTrigger !== undefined) data.requiresTrigger = args.requiresTrigger;
 
     writeIpcFile(TASKS_DIR, data);
 
     return {
       content: [{ type: 'text' as const, text: `Group "${args.name}" registered. It will start receiving messages immediately.` }],
+    };
+  },
+);
+
+server.tool(
+  'gmail_reauth',
+  `Request Gmail re-authorization. Use when Gmail API calls fail with authentication errors (invalid_grant, token expired, 401 Unauthorized). This triggers the host to refresh the access token. If the refresh token itself has expired, the host will send an OAuth authorization link to the user so they can re-authorize Gmail access. After calling this tool, wait a moment and retry your Gmail operation.`,
+  {},
+  async () => {
+    const data = {
+      type: 'gmail_reauth',
+      groupFolder,
+      chatJid,
+      isMain: String(isMain),
+      timestamp: new Date().toISOString(),
+    };
+
+    writeIpcFile(TASKS_DIR, data);
+
+    return {
+      content: [{ type: 'text' as const, text: 'Gmail re-authorization requested. The host will refresh tokens or send an auth link to the user. Wait ~10 seconds then retry your Gmail operation.' }],
     };
   },
 );

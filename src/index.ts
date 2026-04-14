@@ -45,6 +45,7 @@ import {
   storeChatMetadata,
   storeMessage,
 } from './db.js';
+import { ensureGmailTokensFresh, gmailReauth } from './gmail-auth.js';
 import { GroupQueue } from './group-queue.js';
 import { resolveGroupFolderPath } from './group-folder.js';
 import { startIpcWatcher } from './ipc.js';
@@ -60,8 +61,27 @@ import {
   loadSenderAllowlist,
   shouldDropMessage,
 } from './sender-allowlist.js';
-import { extractSessionCommand, handleSessionCommand, isSessionCommandAllowed } from './session-commands.js';
+import { parseImageReferences } from './image.js';
+import {
+  extractSessionCommand,
+  handleSessionCommand,
+  isSessionCommandAllowed,
+} from './session-commands.js';
+import {
+  clearPendingConfirmation,
+  consumePendingConfirmation,
+  formatExtraModeWarning,
+  getBudgetStatus,
+  hasPendingConfirmation,
+  isCancellation,
+  isConfirmation,
+  isUsageGuardEnabled,
+  reportExtraUsageFromStderr,
+  setPendingConfirmation,
+  trackUsage,
+} from './usage-guard.js';
 import { startSchedulerLoop } from './task-scheduler.js';
+import { startNightlyConsolidation } from './nightly-consolidation.js';
 import { Channel, NewMessage, RegisteredGroup } from './types.js';
 import { logger } from './logger.js';
 
@@ -247,18 +267,28 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     timezone: TIMEZONE,
     deps: {
       sendMessage: (text) => channel.sendMessage(chatJid, text),
-      setTyping: (typing) => channel.setTyping?.(chatJid, typing) ?? Promise.resolve(),
-      runAgent: (prompt, onOutput) => runAgent(group, prompt, chatJid, onOutput),
+      setTyping: (typing) =>
+        channel.setTyping?.(chatJid, typing) ?? Promise.resolve(),
+      runAgent: (prompt, onOutput) =>
+        runAgent(group, prompt, chatJid, [], onOutput),
       closeStdin: () => queue.closeStdin(chatJid),
-      advanceCursor: (ts) => { lastAgentTimestamp[chatJid] = ts; saveState(); },
+      advanceCursor: (ts) => {
+        lastAgentTimestamp[chatJid] = ts;
+        saveState();
+      },
       formatMessages,
       canSenderInteract: (msg) => {
-        const hasTrigger = getTriggerPattern(group.trigger).test(msg.content.trim());
+        const hasTrigger = getTriggerPattern(group.trigger).test(
+          msg.content.trim(),
+        );
         const reqTrigger = !isMainGroup && group.requiresTrigger !== false;
-        return isMainGroup || !reqTrigger || (hasTrigger && (
-          msg.is_from_me ||
-          isTriggerAllowed(chatJid, msg.sender, loadSenderAllowlist())
-        ));
+        return (
+          isMainGroup ||
+          !reqTrigger ||
+          (hasTrigger &&
+            (msg.is_from_me ||
+              isTriggerAllowed(chatJid, msg.sender, loadSenderAllowlist())))
+        );
       },
     },
   });
@@ -279,7 +309,94 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     }
   }
 
+  // --- Usage guard: pending confirmation check ---
+  if (isUsageGuardEnabled() && hasPendingConfirmation(chatJid)) {
+    const lastMsg = missedMessages[missedMessages.length - 1];
+    const lastContent = lastMsg.content.trim();
+
+    if (isConfirmation(lastContent)) {
+      // User approved — retrieve and run the stored prompt
+      const storedAction = consumePendingConfirmation(chatJid);
+      if (storedAction) {
+        lastAgentTimestamp[chatJid] = lastMsg.timestamp;
+        saveState();
+        logger.info(
+          { group: group.name },
+          'Usage guard: user confirmed, running stored prompt',
+        );
+        await channel.setTyping?.(chatJid, true);
+        let hadError = false;
+        let outputSentToUser = false;
+        let idleTimer: ReturnType<typeof setTimeout> | null = null;
+        const resetIdle = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => queue.closeStdin(chatJid), IDLE_TIMEOUT);
+        };
+        const confirmedOutput = await runAgent(
+          group,
+          storedAction.prompt,
+          chatJid,
+          storedAction.imageAttachments,
+          async (result) => {
+            if (result.result) {
+              const raw =
+                typeof result.result === 'string'
+                  ? result.result
+                  : JSON.stringify(result.result);
+              const text = raw
+                .replace(/<internal>[\s\S]*?<\/internal>/g, '')
+                .trim();
+              if (text) {
+                await channel.sendMessage(chatJid, text);
+                outputSentToUser = true;
+              }
+              resetIdle();
+            }
+            if (result.status === 'success') queue.notifyIdle(chatJid);
+            if (result.status === 'error') hadError = true;
+          },
+        );
+        await channel.setTyping?.(chatJid, false);
+        if (idleTimer) clearTimeout(idleTimer);
+        if (confirmedOutput !== 'error' && !hadError) {
+          void outputSentToUser; // used above
+        }
+        return confirmedOutput !== 'error' && !hadError;
+      }
+    } else if (isCancellation(lastContent)) {
+      clearPendingConfirmation(chatJid);
+      lastAgentTimestamp[chatJid] = lastMsg.timestamp;
+      saveState();
+      await channel.sendMessage(chatJid, 'Request cancelled.');
+      return true;
+    } else {
+      // New message arrived — treat it as a fresh request, clear the pending action
+      clearPendingConfirmation(chatJid);
+    }
+  }
+  // --- End usage guard: pending confirmation check ---
+
   const prompt = formatMessages(missedMessages, TIMEZONE);
+  const imageAttachments = parseImageReferences(missedMessages);
+
+  // --- Usage guard: extra-usage mode check before running agent ---
+  if (isUsageGuardEnabled()) {
+    const budgetStatus = getBudgetStatus();
+    if (!budgetStatus.allowed) {
+      logger.info(
+        { group: group.name, resetLabel: budgetStatus.resetLabel },
+        'Usage guard: extra-usage mode active, requesting confirmation',
+      );
+      // Advance cursor so these messages won't re-trigger
+      lastAgentTimestamp[chatJid] =
+        missedMessages[missedMessages.length - 1].timestamp;
+      saveState();
+      setPendingConfirmation(chatJid, prompt, imageAttachments);
+      await channel.sendMessage(chatJid, formatExtraModeWarning(budgetStatus));
+      return true;
+    }
+  }
+  // --- End usage guard: extra-usage mode check ---
 
   // Advance cursor so the piping path in startMessageLoop won't re-fetch
   // these messages. Save the old cursor so we can roll back on error.
@@ -311,32 +428,38 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   let hadError = false;
   let outputSentToUser = false;
 
-  const output = await runAgent(group, prompt, chatJid, async (result) => {
-    // Streaming output callback — called for each agent result
-    if (result.result) {
-      const raw =
-        typeof result.result === 'string'
-          ? result.result
-          : JSON.stringify(result.result);
-      // Strip <internal>...</internal> blocks — agent uses these for internal reasoning
-      const text = raw.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
-      logger.info({ group: group.name }, `Agent output: ${raw.length} chars`);
-      if (text) {
-        await channel.sendMessage(chatJid, text);
-        outputSentToUser = true;
+  const output = await runAgent(
+    group,
+    prompt,
+    chatJid,
+    imageAttachments,
+    async (result) => {
+      // Streaming output callback — called for each agent result
+      if (result.result) {
+        const raw =
+          typeof result.result === 'string'
+            ? result.result
+            : JSON.stringify(result.result);
+        // Strip <internal>...</internal> blocks — agent uses these for internal reasoning
+        const text = raw.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
+        logger.info({ group: group.name }, `Agent output: ${raw.length} chars`);
+        if (text) {
+          await channel.sendMessage(chatJid, text);
+          outputSentToUser = true;
+        }
+        // Only reset idle timer on actual results, not session-update markers (result: null)
+        resetIdleTimer();
       }
-      // Only reset idle timer on actual results, not session-update markers (result: null)
-      resetIdleTimer();
-    }
 
-    if (result.status === 'success') {
-      queue.notifyIdle(chatJid);
-    }
+      if (result.status === 'success') {
+        queue.notifyIdle(chatJid);
+      }
 
-    if (result.status === 'error') {
-      hadError = true;
-    }
-  });
+      if (result.status === 'error') {
+        hadError = true;
+      }
+    },
+  );
 
   await channel.setTyping?.(chatJid, false);
   if (idleTimer) clearTimeout(idleTimer);
@@ -368,8 +491,19 @@ async function runAgent(
   group: RegisteredGroup,
   prompt: string,
   chatJid: string,
+  imageAttachments: Array<{ relativePath: string; mediaType: string }> = [],
   onOutput?: (output: ContainerOutput) => Promise<void>,
 ): Promise<'success' | 'error'> {
+  // Wrap onOutput to capture tokenUsage from streamed results
+  let capturedTokenUsage:
+    | { inputTokens: number; outputTokens: number }
+    | undefined;
+  const trackingOnOutput = onOutput
+    ? async (output: ContainerOutput) => {
+        if (output.tokenUsage) capturedTokenUsage = output.tokenUsage;
+        await onOutput(output);
+      }
+    : undefined;
   const isMain = group.isMain === true;
   const sessionId = sessions[group.folder];
 
@@ -399,14 +533,14 @@ async function runAgent(
     new Set(Object.keys(registeredGroups)),
   );
 
-  // Wrap onOutput to track session ID from streamed results
-  const wrappedOnOutput = onOutput
+  // Wrap onOutput to track session ID and token usage from streamed results
+  const wrappedOnOutput = trackingOnOutput
     ? async (output: ContainerOutput) => {
         if (output.newSessionId) {
           sessions[group.folder] = output.newSessionId;
           setSession(group.folder, output.newSessionId);
         }
-        await onOutput(output);
+        await trackingOnOutput(output);
       }
     : undefined;
 
@@ -420,6 +554,10 @@ async function runAgent(
         chatJid,
         isMain,
         assistantName: ASSISTANT_NAME,
+        ...(imageAttachments.length > 0 && { imageAttachments }),
+        ...(group.containerConfig?.model && {
+          model: group.containerConfig.model,
+        }),
       },
       (proc, containerName) =>
         queue.registerProcess(chatJid, proc, containerName, group.folder),
@@ -438,6 +576,10 @@ async function runAgent(
       );
       return 'error';
     }
+
+    // Track token usage for budget enforcement
+    const usage = capturedTokenUsage ?? output.tokenUsage;
+    trackUsage(group.folder, chatJid, usage);
 
     return 'success';
   } catch (err) {
@@ -497,14 +639,23 @@ async function startMessageLoop(): Promise<void> {
           // --- Session command interception (message loop) ---
           // Scan ALL messages in the batch for a session command.
           const loopCmdMsg = groupMessages.find(
-            (m) => extractSessionCommand(m.content, getTriggerPattern(group.trigger)) !== null,
+            (m) =>
+              extractSessionCommand(
+                m.content,
+                getTriggerPattern(group.trigger),
+              ) !== null,
           );
 
           if (loopCmdMsg) {
             // Only close active container if the sender is authorized — otherwise an
             // untrusted user could kill in-flight work by sending /compact (DoS).
             // closeStdin no-ops internally when no container is active.
-            if (isSessionCommandAllowed(isMainGroup, loopCmdMsg.is_from_me === true)) {
+            if (
+              isSessionCommandAllowed(
+                isMainGroup,
+                loopCmdMsg.is_from_me === true,
+              )
+            ) {
               queue.closeStdin(chatJid);
             }
             // Enqueue so processGroupMessages handles auth + cursor advancement.
@@ -742,11 +893,39 @@ async function main(): Promise<void> {
       if (text) await channel.sendMessage(jid, text);
     },
   });
+  startNightlyConsolidation({
+    registeredGroups: () => registeredGroups,
+    getSessions: () => sessions,
+    queue,
+    onProcess: (groupJid, proc, containerName, groupFolder) =>
+      queue.registerProcess(groupJid, proc, containerName, groupFolder),
+  });
   startIpcWatcher({
     sendMessage: (jid, text) => {
       const channel = findChannel(channels, jid);
       if (!channel) throw new Error(`No channel for JID: ${jid}`);
       return channel.sendMessage(jid, text);
+    },
+    sendImage: (jid, filePath, caption, threadId) => {
+      const channel = findChannel(channels, jid);
+      if (!channel) throw new Error(`No channel for JID: ${jid}`);
+      if (!channel.sendImage)
+        throw new Error(`Channel for ${jid} does not support sendImage`);
+      return channel.sendImage(jid, filePath, caption, threadId);
+    },
+    sendAudio: (jid, filePath, caption, threadId) => {
+      const channel = findChannel(channels, jid);
+      if (!channel) throw new Error(`No channel for JID: ${jid}`);
+      if (!channel.sendAudio)
+        throw new Error(`Channel for ${jid} does not support sendAudio`);
+      return channel.sendAudio(jid, filePath, caption, threadId);
+    },
+    sendDocument: (jid, filePath, caption, threadId) => {
+      const channel = findChannel(channels, jid);
+      if (!channel) throw new Error(`No channel for JID: ${jid}`);
+      if (!channel.sendDocument)
+        throw new Error(`Channel for ${jid} does not support sendDocument`);
+      return channel.sendDocument(jid, filePath, caption, threadId);
     },
     registeredGroups: () => registeredGroups,
     registerGroup,
@@ -774,6 +953,51 @@ async function main(): Promise<void> {
       }));
       for (const group of Object.values(registeredGroups)) {
         writeTasksSnapshot(group.folder, group.isMain === true, taskRows);
+      }
+    },
+    gmailReauth: async (notifyJid: string) => {
+      // First try a simple token refresh
+      const refreshed = await ensureGmailTokensFresh();
+      if (refreshed) {
+        const channel = findChannel(channels, notifyJid);
+        if (channel) {
+          await channel.sendMessage(
+            notifyJid,
+            'Gmail tokens refreshed successfully. Retrying should work now.',
+          );
+        }
+        return;
+      }
+
+      // Refresh token dead — full re-auth needed
+      const channel = findChannel(channels, notifyJid);
+      const success = await gmailReauth(async (url) => {
+        if (channel) {
+          await channel.sendMessage(
+            notifyJid,
+            `Gmail access expired. Click this link to re-authorize:\n\n${url}\n\nLink valid for 5 minutes.`,
+          );
+        } else {
+          logger.error({ notifyJid }, 'No channel to send Gmail auth URL');
+        }
+      });
+
+      if (success && channel) {
+        await channel.sendMessage(
+          notifyJid,
+          'Gmail re-authorized successfully. Agents can use Gmail again.',
+        );
+        // Reconnect the Gmail channel with fresh tokens
+        const gmailChannel = channels.find((ch) => ch.name === 'gmail');
+        if (gmailChannel) {
+          await gmailChannel.disconnect();
+          await gmailChannel.connect();
+        }
+      } else if (!success && channel) {
+        await channel.sendMessage(
+          notifyJid,
+          'Gmail re-authorization failed or timed out. Try /add-gmail to set up again.',
+        );
       }
     },
   });
