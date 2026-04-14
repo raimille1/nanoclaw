@@ -24,6 +24,7 @@ RUN apt-get update && apt-get install -y \
     libdrm2 \
     libxshmfence1 \
     curl \
+    ffmpeg \
     git \
     imagemagick \
     jq \
@@ -34,6 +35,11 @@ RUN apt-get update && apt-get install -y \
     python3-venv \
     unzip \
     && rm -rf /var/lib/apt/lists/*
+
+# yt-dlp — used by the watch_video MCP tool for URL-based video ingestion
+RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
+    && chmod +x /usr/local/bin/yt-dlp \
+    && yt-dlp --version
 
 # Install Python packages for Google Sheets access and flight search
 RUN pip3 install --break-system-packages gspread google-auth "flights[mcp]"
