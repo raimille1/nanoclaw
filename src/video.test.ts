@@ -191,7 +191,7 @@ describe('processVideo — full pipeline', () => {
     expect(result!.content.match(/\[Image: videos\/frames\//g)?.length).toBe(8);
   });
 
-  it('always emits 8 frame references even when frame extraction partially fails', async () => {
+  it('emits only successfully extracted frame references', async () => {
     const buffer = Buffer.from('fake video');
     let frameCount = 0;
     vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {
@@ -201,7 +201,7 @@ describe('processVideo — full pipeline', () => {
         const out = argList.find((a) => a.endsWith('.jpg'));
         if (out) {
           frameCount++;
-          // Fail frames 3, 5, 7 — still expect 8 lines in output
+          // Fail frames 3, 5, 7 — expect only 5 lines in output
           if ([3, 5, 7].includes(frameCount)) throw new Error('frame failed');
           fsModule.writeFileSync(out, Buffer.from('fake'));
         }
@@ -214,6 +214,6 @@ describe('processVideo — full pipeline', () => {
     delete process.env.OPENAI_API_KEY;
 
     const result = await processVideo(buffer, tmpDir, '');
-    expect(result!.content.match(/\[Image: videos\/frames\//g)?.length).toBe(8);
+    expect(result!.content.match(/\[Image: videos\/frames\//g)?.length).toBe(5);
   });
 });

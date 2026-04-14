@@ -152,9 +152,16 @@ export async function processVideo(
     try {
       const audioBuffer = fs.readFileSync(audioPath);
       const audioResult = await processAudio(audioBuffer, groupDir, 'mp3');
-      if (audioResult?.content.startsWith('[Voice: ')) {
-        const transcript = audioResult.content.slice('[Voice: '.length, -1);
-        transcriptLine = `[Transcript: ${transcript}]`;
+      if (audioResult) {
+        if (audioResult.content.startsWith('[Voice: ')) {
+          const transcript = audioResult.content.slice('[Voice: '.length, -1);
+          transcriptLine = `[Transcript: ${transcript}]`;
+        }
+        // Clean up the persistent copy processAudio wrote to attachments/
+        try {
+          const savedPath = path.join(groupDir, audioResult.relativePath);
+          if (fs.existsSync(savedPath)) fs.unlinkSync(savedPath);
+        } catch { /* ignore */ }
       }
     } finally {
       try { fs.unlinkSync(audioPath); } catch { /* ignore */ }
@@ -165,19 +172,12 @@ export async function processVideo(
   const framesDir = path.join(groupDir, 'videos', 'frames', videoId);
   const framePaths = extractFrames(filePath, effectiveDuration, framesDir);
 
-  // Always emit FRAME_COUNT lines for a stable shape; use expected filename
-  // when a particular frame failed to extract.
   const lines: string[] = [
     `[Video: ${relativePath}]${trailingCaption}`.trimEnd(),
     transcriptLine,
   ];
-  for (let i = 0; i < FRAME_COUNT; i++) {
-    const p = framePaths[i];
-    if (p) {
-      lines.push(`[Image: videos/frames/${videoId}/${path.basename(p)}]`);
-    } else {
-      lines.push(`[Image: videos/frames/${videoId}/frame-${String(i + 1).padStart(2, '0')}.jpg]`);
-    }
+  for (const p of framePaths) {
+    lines.push(`[Image: videos/frames/${videoId}/${path.basename(p)}]`);
   }
 
   return {

@@ -3,7 +3,7 @@ import path from 'path';
 import sharp from 'sharp';
 
 const MAX_DIMENSION = 1024;
-const IMAGE_REF_PATTERN = /\[Image: (attachments\/[^\]]+)\]/g;
+const IMAGE_REF_PATTERN = /\[Image: ((?:attachments|videos)\/[^\]]+)\]/g;
 
 export interface ProcessedImage {
   content: string;
