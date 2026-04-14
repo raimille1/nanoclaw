@@ -28,6 +28,8 @@ function downloadHttps(url: string): Promise<Buffer> {
   });
 }
 
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+
 export interface TelegramChannelOpts {
   onMessage: OnInboundMessage;
   onChatMetadata: OnChatMetadata;
@@ -277,7 +279,6 @@ export class TelegramChannel implements Channel {
         is_from_me: false,
       });
     });
-    const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 
     const handleVideo = async (
       ctx: any,
@@ -322,12 +323,12 @@ export class TelegramChannel implements Channel {
 
       let content = `[${label}]${captionText ? ' ' + captionText : ''}`;
       try {
-        const { processVideo } = await import('../video.js');
         const file = await this.bot!.api.getFile(fileId);
         if (file.file_path) {
           const url = `https://api.telegram.org/file/bot${this.botToken}/${file.file_path}`;
           const buffer = await downloadHttps(url);
           const groupDir = resolveGroupFolderPath(group.folder);
+          const { processVideo } = await import('../video.js');
           const processed = await processVideo(buffer, groupDir, captionText, ext);
           if (processed) {
             content = processed.content;

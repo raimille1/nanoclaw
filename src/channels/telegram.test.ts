@@ -100,7 +100,6 @@ vi.mock('grammy', () => ({
 
 import { TelegramChannel, TelegramChannelOpts } from './telegram.js';
 import { processVideo } from '../video.js';
-import { resolveGroupFolderPath } from '../group-folder.js';
 
 // --- Test helpers ---
 
@@ -1069,6 +1068,22 @@ describe('TelegramChannel', () => {
       await triggerMediaMessage('message:animation', animationCtx);
 
       expect(mockProcessVideo).toHaveBeenCalledTimes(2);
+      // First call: video_note → ext 'mp4'
+      expect(mockProcessVideo).toHaveBeenNthCalledWith(
+        1,
+        expect.any(Buffer),
+        expect.any(String),
+        expect.any(String),
+        'mp4',
+      );
+      // Second call: animation → ext 'mp4'
+      expect(mockProcessVideo).toHaveBeenNthCalledWith(
+        2,
+        expect.any(Buffer),
+        expect.any(String),
+        expect.any(String),
+        'mp4',
+      );
     });
   });
 });
