@@ -12,7 +12,7 @@ Self-registering plugins. Each channel module calls `registerChannel()` on impor
 
 - **channels/registry.ts** — Factory registry. `registerChannel(name, factory)`, `getChannelFactory(name)`.
 - **channels/index.ts** — Barrel import. Currently loads: Gmail, Telegram.
-- **channels/telegram.ts** — `TelegramChannel` class using grammy. JID prefix: `tg:`. Supports: text (4096 char split), images (`sendPhoto`), audio (`sendVoice`), documents (`sendDocument`). Inbound: handles text, photos (resize+vision), voice/audio (Whisper transcription), documents (PDF extraction), stickers, locations, contacts.
+- **channels/telegram.ts** — `TelegramChannel` class using grammy. JID prefix: `tg:`. Supports: text (4096 char split), images (`sendPhoto`), audio (`sendVoice`), documents (`sendDocument`). Inbound: handles text (with video-URL tagging via `extractVideoLinks`), photos (resize+vision), voice/audio (Whisper transcription), video/video_note/animation (transcript + 8 frames via `processVideo`; rejects >50MB before download), documents (PDF extraction), stickers, locations, contacts.
 - **channels/gmail.ts** — `GmailChannel` class using googleapis. JID prefix: `gmail:`. OAuth2 from `~/.gmail-mcp/`. Polls unread every 60s with exponential backoff. Sends replies as RFC 2822 email. Supports attachments via MIME multipart (audio, documents). Delivers to main group only.
 
 **To add a new channel:** Create `channels/{name}.ts`, implement `Channel` interface, call `registerChannel()` at module scope, add import to `channels/index.ts`.
@@ -39,6 +39,7 @@ Self-registering plugins. Each channel module calls `registerChannel()` on impor
 - **image.ts** — `processImage()`: resize to max 1024px with sharp, save as JPEG (quality 85). `parseImageReferences()`: extract `[Image: path]` references from message content.
 - **audio.ts** — `processAudio()`: save raw audio, transcribe via OpenAI Whisper if `OPENAI_API_KEY` set. Returns `[Voice: transcript]` or file path fallback.
 - **document.ts** — `processDocument()`: save PDF, extract text via `pdftotext` CLI (max 50k chars). Returns `[PDF: filename]\n{text}`.
+- **video.ts** — `processVideo()`: saves buffer to `{groupDir}/videos/`, probes duration via `ffprobe`, rejects if >50MB/>10min, extracts audio to mp3 and routes through `audio.ts` for Whisper transcription, then extracts 8 evenly-spaced 1024px JPEG frames via `ffmpeg` to `videos/frames/{videoId}/`. Returns content string: `[Video: ...]`, `[Transcript: ...]`, plus one `[Image: videos/frames/...]` per successfully-extracted frame (fed to Claude as vision blocks via `parseImageReferences`). `extractVideoLinks()` regex-scans text for YouTube, youtu.be, Vimeo, TikTok, Instagram reels, and direct video URLs so channels can tag them for the `watch_video` container tool.
 
 ### Security
 - **sender-allowlist.ts** — Per-chat sender access control. Modes: `trigger` (all messages stored, only allowed senders trigger agent) and `drop` (non-allowed messages discarded). Config at `~/.config/nanoclaw/sender-allowlist.json`.
@@ -69,3 +70,13 @@ Pattern to follow (as done for audio/document):
 4. Add IPC type handler in `ipc.ts` (copy the image pattern)
 5. Wire deps in `index.ts` `startIpcWatcher()` call
 6. Update test mocks in `ipc-auth.test.ts`
+
+## Adding New Inbound Media Types
+
+Host-side pattern (as done for image, audio, document, video):
+1. Create `src/{type}.ts` with a `process{Type}()` function returning `{ content, relativePath }`.
+2. Call it from each channel's inbound handler (telegram.ts, etc.). Pre-check file size and reject oversized attachments before downloading.
+3. The `content` string should embed references the agent can use: `[Image: ...]` for vision (handled by `parseImageReferences`), inline text for PDFs, transcripts for audio/video.
+4. Add a `{type}.test.ts` that mocks any shelled-out tools via `vi.spyOn(child_process, 'execFileSync')` (plus `vi.mock('child_process', ...)` at the top for ESM compatibility).
+5. Any process that shells out to a system binary (ffmpeg, ffprobe, pdftotext, yt-dlp) must be installed on the host — document in README.
+6. New channels MUST adopt this pattern — never add media handling that only works on one channel (see `feedback_all_channels` memory).

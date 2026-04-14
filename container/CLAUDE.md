@@ -9,7 +9,7 @@ Everything that runs inside the Docker container when an agent processes a messa
 docker builder prune && ./container/build.sh  # Force clean rebuild (COPY cache issue)
 ```
 
-**Base image:** node:22-slim (Debian). Installs: chromium, docker.io, fonts, imagemagick, jq, poppler-utils, python3, AWS CLI v2, agent-browser, claude-code.
+**Base image:** node:22-slim (Debian). Installs: chromium, docker.io, fonts, ffmpeg, imagemagick, jq, poppler-utils, python3, AWS CLI v2, yt-dlp, agent-browser, claude-code.
 
 **Entry point:** `entrypoint.sh` reads JSON from stdin, compiles agent-runner TypeScript, runs it.
 
@@ -45,6 +45,7 @@ Standalone MCP server that the Claude agent inside the container uses as a tool 
 | `cancel_task` | `cancel_task` | Delete a scheduled task |
 | `update_task` | `update_task` | Modify task prompt/schedule |
 | `register_group` | `register_group` | Register new chat (main only) |
+| `watch_video` | (returns inline) | Download a video URL via yt-dlp, extract transcript + 8 frames, return paths for the agent to Read. Caps at 50 MB / 10 min. Caches per URL hash at `/workspace/videos/cache/{id}/`. |
 
 All tools write JSON to `/workspace/ipc/messages/` or `/workspace/ipc/tasks/`. Host polls these directories.
 
@@ -103,3 +104,5 @@ Tools are namespaced as `mcp__<server>__<tool>` (e.g., `mcp__fli__search_flights
 3. Set appropriate `type` field in the JSON data
 4. Add corresponding handler in host-side `src/ipc.ts`
 5. Rebuild container: `./container/build.sh`
+
+**Compute-only tools** (like `watch_video`) run work entirely inside the container and return results in the MCP response directly, without writing an IPC file. Use this pattern when the tool's side effects don't need to be visible to the host. The host-side `src/ipc.ts` gets no new handler — the container's Whisper/ffmpeg/yt-dlp calls stay sandboxed.
