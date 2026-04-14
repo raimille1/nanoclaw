@@ -979,6 +979,45 @@ describe('TelegramChannel', () => {
     });
   });
 
+  // --- Video URL tagging ---
+
+  describe('video URL tagging', () => {
+    it('appends [Video link: URL] when a video URL is in the text', async () => {
+      const { extractVideoLinks } = await import('../video.js');
+      (extractVideoLinks as any).mockReturnValue(['https://youtu.be/abc']);
+
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      const ctx = createTextCtx({ text: 'check https://youtu.be/abc out' });
+      await triggerTextMessage(ctx);
+
+      expect(opts.onMessage).toHaveBeenCalledWith(
+        'tg:100200300',
+        expect.objectContaining({
+          content: expect.stringContaining('[Video link: https://youtu.be/abc — use watch_video tool to analyze]'),
+        }),
+      );
+    });
+
+    it('does not append tag when text has no video URL', async () => {
+      const { extractVideoLinks } = await import('../video.js');
+      (extractVideoLinks as any).mockReturnValue([]);
+
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      const ctx = createTextCtx({ text: 'just a plain message' });
+      await triggerTextMessage(ctx);
+
+      const calls = (opts.onMessage as any).mock.calls;
+      const content = calls[0]?.[1]?.content || '';
+      expect(content).not.toContain('[Video link:');
+    });
+  });
+
   // --- Video handling ---
 
   describe('video handling', () => {
