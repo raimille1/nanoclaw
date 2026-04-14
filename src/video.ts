@@ -48,8 +48,9 @@ function saveVideo(
 ): { filePath: string; _videoId: string; relativePath: string } {
   const videoDir = path.join(groupDir, 'videos');
   fs.mkdirSync(videoDir, { recursive: true });
+  const safeExt = ext.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'mp4';
   const _videoId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const filename = `${_videoId}.${ext}`;
+  const filename = `${_videoId}.${safeExt}`;
   const filePath = path.join(videoDir, filename);
   fs.writeFileSync(filePath, buffer);
   return { filePath, _videoId, relativePath: `videos/${filename}` };
@@ -76,9 +77,10 @@ export async function processVideo(
 
   const duration = probeDuration(filePath);
   if (duration !== null && duration > MAX_DURATION_SEC) {
+    try { fs.unlinkSync(filePath); } catch { /* ignore */ }
     return {
       content: `[Video: too large — max 50MB/10min]${trailingCaption}`,
-      relativePath,
+      relativePath: '',
     };
   }
 

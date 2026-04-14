@@ -99,4 +99,35 @@ describe('processVideo — size/duration guardrails', () => {
     const result = await processVideo(big, tmpDir, 'my ad');
     expect(result?.content).toContain('my ad');
   });
+
+  it('deletes video file after duration reject', async () => {
+    const small = Buffer.from('fake mp4 bytes');
+    vi.spyOn(child_process, 'execFileSync').mockImplementation(((cmd: any) => {
+      if (cmd === 'ffprobe') return Buffer.from('700.0\n');
+      return Buffer.from('');
+    }) as any);
+    await processVideo(small, tmpDir, '');
+    // videos dir exists but should have no files
+    const videoDir = path.join(tmpDir, 'videos');
+    const files = fsModule.readdirSync(videoDir).filter((f) => !f.startsWith('.'));
+    expect(files.length).toBe(0);
+  });
+
+  it('rejects dangerous ext values', async () => {
+    const small = Buffer.from('fake');
+    vi.spyOn(child_process, 'execFileSync').mockImplementation(((cmd: any) => {
+      if (cmd === 'ffprobe') return Buffer.from('10.0\n');
+      return Buffer.from('');
+    }) as any);
+    const result = await processVideo(small, tmpDir, '', '../../../etc/evil');
+    // Saved file must stay inside videos/
+    const videoDir = path.join(tmpDir, 'videos');
+    const files = fsModule.readdirSync(videoDir);
+    expect(files.length).toBe(1);
+    expect(files[0]).not.toContain('..');
+    expect(files[0]).not.toContain('/');
+    // relativePath in result must also stay inside videos/
+    expect(result!.relativePath.startsWith('videos/')).toBe(true);
+    expect(result!.relativePath).not.toContain('..');
+  });
 });
