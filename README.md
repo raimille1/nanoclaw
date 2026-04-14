@@ -127,6 +127,8 @@ Skills we'd like to see:
 - Node.js 20+
 - [Claude Code](https://claude.ai/download)
 - [Apple Container](https://github.com/apple/container) (macOS) or [Docker](https://docker.com/products/docker-desktop) (macOS/Linux)
+- `ffmpeg` and `ffprobe` for host-side video processing (`apt install ffmpeg` on Linux, `brew install ffmpeg` on macOS)
+- `poppler-utils` for PDF text extraction (usually pre-installed; `apt install poppler-utils` if missing)
 
 ## Architecture
 

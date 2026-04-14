@@ -1,8 +1,11 @@
+import fs from 'fs';
 import https from 'https';
-import { Api, Bot } from 'grammy';
+import { Api, Bot, InputFile } from 'grammy';
 
 import { ASSISTANT_NAME, TRIGGER_PATTERN } from '../config.js';
 import { readEnvFile } from '../env.js';
+import { resolveGroupFolderPath } from '../group-folder.js';
+import { processImage } from '../image.js';
 import { logger } from '../logger.js';
 import { registerChannel, ChannelOpts } from './registry.js';
 import {
@@ -11,6 +14,21 @@ import {
   OnInboundMessage,
   RegisteredGroup,
 } from '../types.js';
+
+function downloadHttps(url: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    https
+      .get(url, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve(Buffer.concat(chunks)));
+        res.on('error', reject);
+      })
+      .on('error', reject);
+  });
+}
+
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 
 export interface TelegramChannelOpts {
   onMessage: OnInboundMessage;
@@ -149,6 +167,16 @@ export class TelegramChannel implements Channel {
         return;
       }
 
+      // Tag video URLs so the agent knows it can call watch_video.
+      const { extractVideoLinks } = await import('../video.js');
+      const videoLinks = extractVideoLinks(content);
+      if (videoLinks.length > 0) {
+        const tags = videoLinks
+          .map((u) => `[Video link: ${u} — use watch_video tool to analyze]`)
+          .join('\n');
+        content = `${content}\n${tags}`;
+      }
+
       // Deliver message — startMessageLoop() will pick it up
       this.opts.onMessage(chatJid, {
         id: msgId,
@@ -201,13 +229,357 @@ export class TelegramChannel implements Channel {
       });
     };
 
-    this.bot.on('message:photo', (ctx) => storeNonText(ctx, '[Photo]'));
-    this.bot.on('message:video', (ctx) => storeNonText(ctx, '[Video]'));
-    this.bot.on('message:voice', (ctx) => storeNonText(ctx, '[Voice message]'));
-    this.bot.on('message:audio', (ctx) => storeNonText(ctx, '[Audio]'));
-    this.bot.on('message:document', (ctx) => {
-      const name = ctx.message.document?.file_name || 'file';
-      storeNonText(ctx, `[Document: ${name}]`);
+    this.bot.on('message:photo', async (ctx) => {
+      const chatJid = `tg:${ctx.chat.id}`;
+      const group = this.opts.registeredGroups()[chatJid];
+      if (!group) return;
+
+      const timestamp = new Date(ctx.message.date * 1000).toISOString();
+      const senderName =
+        ctx.from?.first_name ||
+        ctx.from?.username ||
+        ctx.from?.id?.toString() ||
+        'Unknown';
+      const captionText = ctx.message.caption || '';
+      const isGroup =
+        ctx.chat.type === 'group' || ctx.chat.type === 'supergroup';
+
+      this.opts.onChatMetadata(
+        chatJid,
+        timestamp,
+        undefined,
+        'telegram',
+        isGroup,
+      );
+
+      // Pick the highest-resolution photo size
+      const photos = ctx.message.photo;
+      const largest = photos[photos.length - 1];
+      let content = captionText ? `[Photo] ${captionText}` : '[Photo]';
+
+      try {
+        const file = await this.bot!.api.getFile(largest.file_id);
+        if (file.file_path) {
+          const url = `https://api.telegram.org/file/bot${this.botToken}/${file.file_path}`;
+          const buffer = await downloadHttps(url);
+          const groupDir = resolveGroupFolderPath(group.folder);
+          const processed = await processImage(buffer, groupDir, captionText);
+          if (processed) {
+            content = processed.content;
+            logger.info(
+              { chatJid, path: processed.relativePath },
+              'Telegram photo processed',
+            );
+          }
+        }
+      } catch (err) {
+        logger.warn(
+          { chatJid, err },
+          'Telegram photo download failed, using placeholder',
+        );
+      }
+
+      this.opts.onMessage(chatJid, {
+        id: ctx.message.message_id.toString(),
+        chat_jid: chatJid,
+        sender: ctx.from?.id?.toString() || '',
+        sender_name: senderName,
+        content,
+        timestamp,
+        is_from_me: false,
+      });
+    });
+
+    const handleVideo = async (
+      ctx: any,
+      fileId: string,
+      fileSize: number | undefined,
+      ext: string,
+      label: string,
+    ) => {
+      const chatJid = `tg:${ctx.chat.id}`;
+      const group = this.opts.registeredGroups()[chatJid];
+      if (!group) return;
+
+      const timestamp = new Date(ctx.message.date * 1000).toISOString();
+      const senderName =
+        ctx.from?.first_name ||
+        ctx.from?.username ||
+        ctx.from?.id?.toString() ||
+        'Unknown';
+      const captionText = ctx.message.caption || '';
+      const isGroup =
+        ctx.chat.type === 'group' || ctx.chat.type === 'supergroup';
+
+      this.opts.onChatMetadata(chatJid, timestamp, undefined, 'telegram', isGroup);
+
+      const baseMessage = {
+        id: ctx.message.message_id.toString(),
+        chat_jid: chatJid,
+        sender: ctx.from?.id?.toString() || '',
+        sender_name: senderName,
+        timestamp,
+        is_from_me: false,
+      };
+
+      // Reject oversize before downloading
+      if (fileSize && fileSize > MAX_VIDEO_BYTES) {
+        this.opts.onMessage(chatJid, {
+          ...baseMessage,
+          content: `[${label}: too large — max 50MB/10min]${captionText ? ' ' + captionText : ''}`,
+        });
+        return;
+      }
+
+      let content = `[${label}]${captionText ? ' ' + captionText : ''}`;
+      try {
+        const file = await this.bot!.api.getFile(fileId);
+        if (file.file_path) {
+          const url = `https://api.telegram.org/file/bot${this.botToken}/${file.file_path}`;
+          const buffer = await downloadHttps(url);
+          const groupDir = resolveGroupFolderPath(group.folder);
+          const { processVideo } = await import('../video.js');
+          const processed = await processVideo(buffer, groupDir, captionText, ext);
+          if (processed) {
+            content = processed.content;
+            logger.info(
+              { chatJid, path: processed.relativePath },
+              `Telegram ${label.toLowerCase()} processed`,
+            );
+          }
+        }
+      } catch (err) {
+        logger.warn(
+          { chatJid, err },
+          `Telegram ${label.toLowerCase()} processing failed, using placeholder`,
+        );
+      }
+
+      this.opts.onMessage(chatJid, { ...baseMessage, content });
+    };
+
+    this.bot.on('message:video', (ctx) =>
+      handleVideo(
+        ctx,
+        ctx.message.video.file_id,
+        ctx.message.video.file_size,
+        (ctx.message.video.mime_type?.split('/')[1]) || 'mp4',
+        'Video',
+      ),
+    );
+    this.bot.on('message:video_note', (ctx) =>
+      handleVideo(
+        ctx,
+        ctx.message.video_note.file_id,
+        ctx.message.video_note.file_size,
+        'mp4',
+        'Video note',
+      ),
+    );
+    this.bot.on('message:animation', (ctx) =>
+      handleVideo(
+        ctx,
+        ctx.message.animation.file_id,
+        ctx.message.animation.file_size,
+        (ctx.message.animation.mime_type?.split('/')[1]) || 'mp4',
+        'Animation',
+      ),
+    );
+
+    // Voice and audio: download, save, and transcribe via global audio module
+    const handleAudio = async (ctx: any, fileId: string, ext: string) => {
+      const chatJid = `tg:${ctx.chat.id}`;
+      const group = this.opts.registeredGroups()[chatJid];
+      if (!group) return;
+
+      const timestamp = new Date(ctx.message.date * 1000).toISOString();
+      const senderName =
+        ctx.from?.first_name ||
+        ctx.from?.username ||
+        ctx.from?.id?.toString() ||
+        'Unknown';
+      const caption = ctx.message.caption ? ` ${ctx.message.caption}` : '';
+      const isGroup =
+        ctx.chat.type === 'group' || ctx.chat.type === 'supergroup';
+
+      this.opts.onChatMetadata(
+        chatJid,
+        timestamp,
+        undefined,
+        'telegram',
+        isGroup,
+      );
+
+      let content = '[Voice message]';
+      try {
+        const file = await this.bot!.api.getFile(fileId);
+        if (file.file_path) {
+          const url = `https://api.telegram.org/file/bot${this.botToken}/${file.file_path}`;
+          const buffer = await downloadHttps(url);
+          const groupDir = resolveGroupFolderPath(group.folder);
+          const { processAudio } = await import('../audio.js');
+          const processed = await processAudio(buffer, groupDir, ext);
+          if (processed) {
+            content = processed.content;
+            logger.info(
+              { chatJid, path: processed.relativePath },
+              'Telegram audio processed',
+            );
+          }
+        }
+      } catch (err) {
+        logger.warn(
+          { chatJid, err },
+          'Telegram audio download failed, using placeholder',
+        );
+      }
+
+      this.opts.onMessage(chatJid, {
+        id: ctx.message.message_id.toString(),
+        chat_jid: chatJid,
+        sender: ctx.from?.id?.toString() || '',
+        sender_name: senderName,
+        content: `${content}${caption}`,
+        timestamp,
+        is_from_me: false,
+      });
+    };
+
+    this.bot.on('message:voice', (ctx) =>
+      handleAudio(ctx, ctx.message.voice.file_id, 'ogg'),
+    );
+    this.bot.on('message:audio', (ctx) =>
+      handleAudio(
+        ctx,
+        ctx.message.audio.file_id,
+        ctx.message.audio.mime_type?.split('/')[1] || 'mp3',
+      ),
+    );
+    this.bot.on('message:document', async (ctx) => {
+      const chatJid = `tg:${ctx.chat.id}`;
+      const group = this.opts.registeredGroups()[chatJid];
+      if (!group) return;
+
+      const doc = ctx.message.document;
+      const name = doc?.file_name || 'file';
+      const mimeType = doc?.mime_type || '';
+      const timestamp = new Date(ctx.message.date * 1000).toISOString();
+      const senderName =
+        ctx.from?.first_name ||
+        ctx.from?.username ||
+        ctx.from?.id?.toString() ||
+        'Unknown';
+      const caption = ctx.message.caption ? ` ${ctx.message.caption}` : '';
+      const isGroup =
+        ctx.chat.type === 'group' || ctx.chat.type === 'supergroup';
+
+      this.opts.onChatMetadata(
+        chatJid,
+        timestamp,
+        undefined,
+        'telegram',
+        isGroup,
+      );
+
+      const isPdf =
+        mimeType === 'application/pdf' || name.toLowerCase().endsWith('.pdf');
+      const isImage = mimeType.startsWith('image/');
+      const { isTextFile } = await import('../document.js');
+      const isText = mimeType.startsWith('text/') || isTextFile(name);
+
+      // Try to download and process PDFs, images, and text files
+      if (doc?.file_id && (isPdf || isImage || isText)) {
+        try {
+          const file = await this.bot!.api.getFile(doc.file_id);
+          if (file.file_path) {
+            const url = `https://api.telegram.org/file/bot${this.botToken}/${file.file_path}`;
+            const buffer = await downloadHttps(url);
+            const groupDir = resolveGroupFolderPath(group.folder);
+
+            if (isImage) {
+              const processed = await processImage(
+                buffer,
+                groupDir,
+                caption.trim(),
+              );
+              if (processed) {
+                this.opts.onMessage(chatJid, {
+                  id: ctx.message.message_id.toString(),
+                  chat_jid: chatJid,
+                  sender: ctx.from?.id?.toString() || '',
+                  sender_name: senderName,
+                  content: processed.content,
+                  timestamp,
+                  is_from_me: false,
+                });
+                logger.info(
+                  { chatJid, path: processed.relativePath },
+                  'Telegram document image processed',
+                );
+                return;
+              }
+            }
+
+            if (isPdf) {
+              const { processDocument } = await import('../document.js');
+              const result = await processDocument(buffer, name, groupDir);
+              if (result) {
+                this.opts.onMessage(chatJid, {
+                  id: ctx.message.message_id.toString(),
+                  chat_jid: chatJid,
+                  sender: ctx.from?.id?.toString() || '',
+                  sender_name: senderName,
+                  content: `${result.content}${caption}`,
+                  timestamp,
+                  is_from_me: false,
+                });
+                logger.info(
+                  { chatJid, path: result.relativePath },
+                  'Telegram PDF processed',
+                );
+                return;
+              }
+            }
+
+            if (isText) {
+              const { processTextFile } = await import('../document.js');
+              const result = await processTextFile(buffer, name, groupDir);
+              if (result) {
+                this.opts.onMessage(chatJid, {
+                  id: ctx.message.message_id.toString(),
+                  chat_jid: chatJid,
+                  sender: ctx.from?.id?.toString() || '',
+                  sender_name: senderName,
+                  content: `${result.content}${caption}`,
+                  timestamp,
+                  is_from_me: false,
+                });
+                logger.info(
+                  { chatJid, path: result.relativePath },
+                  'Telegram text file processed',
+                );
+                return;
+              }
+            }
+          }
+        } catch (err) {
+          logger.warn(
+            { chatJid, name, err },
+            'Telegram document processing failed, using placeholder',
+          );
+        }
+      }
+
+      // Fallback: store as placeholder
+      this.opts.onMessage(chatJid, {
+        id: ctx.message.message_id.toString(),
+        chat_jid: chatJid,
+        sender: ctx.from?.id?.toString() || '',
+        sender_name: senderName,
+        content: `[Document: ${name}]${caption}`,
+        timestamp,
+        is_from_me: false,
+      });
     });
     this.bot.on('message:sticker', (ctx) => {
       const emoji = ctx.message.sticker?.emoji || '';
@@ -280,6 +652,84 @@ export class TelegramChannel implements Channel {
 
   isConnected(): boolean {
     return this.bot !== null;
+  }
+
+  async sendImage(
+    jid: string,
+    filePath: string,
+    caption?: string,
+    threadId?: string,
+  ): Promise<void> {
+    if (!this.bot) {
+      logger.warn('Telegram bot not initialized');
+      return;
+    }
+    try {
+      const numericId = jid.replace(/^tg:/, '');
+      const options: Record<string, unknown> = {};
+      if (threadId) options.message_thread_id = parseInt(threadId, 10);
+      if (caption) options.caption = caption;
+      await this.bot.api.sendPhoto(
+        numericId,
+        new InputFile(fs.createReadStream(filePath)),
+        options,
+      );
+      logger.info({ jid, filePath }, 'Telegram image sent');
+    } catch (err) {
+      logger.error({ jid, filePath, err }, 'Failed to send Telegram image');
+    }
+  }
+
+  async sendAudio(
+    jid: string,
+    filePath: string,
+    caption?: string,
+    threadId?: string,
+  ): Promise<void> {
+    if (!this.bot) {
+      logger.warn('Telegram bot not initialized');
+      return;
+    }
+    try {
+      const numericId = jid.replace(/^tg:/, '');
+      const options: Record<string, unknown> = {};
+      if (threadId) options.message_thread_id = parseInt(threadId, 10);
+      if (caption) options.caption = caption;
+      await this.bot.api.sendVoice(
+        numericId,
+        new InputFile(fs.createReadStream(filePath)),
+        options,
+      );
+      logger.info({ jid, filePath }, 'Telegram audio sent');
+    } catch (err) {
+      logger.error({ jid, filePath, err }, 'Failed to send Telegram audio');
+    }
+  }
+
+  async sendDocument(
+    jid: string,
+    filePath: string,
+    caption?: string,
+    threadId?: string,
+  ): Promise<void> {
+    if (!this.bot) {
+      logger.warn('Telegram bot not initialized');
+      return;
+    }
+    try {
+      const numericId = jid.replace(/^tg:/, '');
+      const options: Record<string, unknown> = {};
+      if (threadId) options.message_thread_id = parseInt(threadId, 10);
+      if (caption) options.caption = caption;
+      await this.bot.api.sendDocument(
+        numericId,
+        new InputFile(fs.createReadStream(filePath)),
+        options,
+      );
+      logger.info({ jid, filePath }, 'Telegram document sent');
+    } catch (err) {
+      logger.error({ jid, filePath, err }, 'Failed to send Telegram document');
+    }
   }
 
   ownsJid(jid: string): boolean {

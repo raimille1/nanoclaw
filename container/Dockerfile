@@ -6,6 +6,7 @@ FROM node:22-slim
 # Install system dependencies for Chromium
 RUN apt-get update && apt-get install -y \
     chromium \
+    docker.io \
     fonts-liberation \
     fonts-noto-cjk \
     fonts-noto-color-emoji \
@@ -23,7 +24,36 @@ RUN apt-get update && apt-get install -y \
     libdrm2 \
     libxshmfence1 \
     curl \
+    ffmpeg \
     git \
+    imagemagick \
+    jq \
+    openssh-client \
+    poppler-utils \
+    python3 \
+    python3-pip \
+    python3-venv \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# yt-dlp — used by the watch_video MCP tool for URL-based video ingestion
+RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
+    && chmod +x /usr/local/bin/yt-dlp \
+    && yt-dlp --version
+
+# Install Python packages for Google Sheets access and flight search
+RUN pip3 install --break-system-packages gspread google-auth "flights[mcp]"
+
+# Install AWS CLI v2 (for test-environment skill — EC2 lifecycle management)
+RUN curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip \
+    && unzip -q /tmp/awscliv2.zip -d /tmp \
+    && /tmp/aws/install \
+    && rm -rf /tmp/aws /tmp/awscliv2.zip
+
+# Install GitHub CLI
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update && apt-get install -y gh \
     && rm -rf /var/lib/apt/lists/*
 
 # Set Chromium path for agent-browser

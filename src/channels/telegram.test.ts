@@ -24,6 +24,34 @@ vi.mock('../logger.js', () => ({
   },
 }));
 
+// Mock video module
+vi.mock('../video.js', () => ({
+  processVideo: vi.fn(),
+  extractVideoLinks: vi.fn(() => []),
+}));
+
+// Mock https (used by downloadHttps inside telegram.ts)
+vi.mock('https', () => ({
+  default: {
+    get: vi.fn((_url: string, cb: (res: any) => void) => {
+      const emitter = { on: vi.fn().mockReturnThis() };
+      cb({
+        on: (event: string, handler: (...args: any[]) => void) => {
+          if (event === 'end') handler();
+          return emitter;
+        },
+      });
+      return emitter;
+    }),
+  },
+}));
+
+// Mock group-folder.js
+vi.mock('../group-folder.js', () => ({
+  resolveGroupFolderPath: vi.fn(() => '/tmp/test-group'),
+  isValidGroupFolder: vi.fn(() => true),
+}));
+
 // --- Grammy mock ---
 
 type Handler = (...args: any[]) => any;
@@ -40,6 +68,7 @@ vi.mock('grammy', () => ({
     api = {
       sendMessage: vi.fn().mockResolvedValue(undefined),
       sendChatAction: vi.fn().mockResolvedValue(undefined),
+      getFile: vi.fn().mockResolvedValue({}),
     };
 
     constructor(token: string) {
@@ -70,6 +99,7 @@ vi.mock('grammy', () => ({
 }));
 
 import { TelegramChannel, TelegramChannelOpts } from './telegram.js';
+import { processVideo } from '../video.js';
 
 // --- Test helpers ---
 
@@ -559,7 +589,9 @@ describe('TelegramChannel', () => {
       const channel = new TelegramChannel('test-token', opts);
       await channel.connect();
 
-      const ctx = createMediaCtx({});
+      const ctx = createMediaCtx({
+        extra: { photo: [{ file_id: 'p1' }] },
+      });
       await triggerMediaMessage('message:photo', ctx);
 
       expect(opts.onMessage).toHaveBeenCalledWith(
@@ -573,7 +605,10 @@ describe('TelegramChannel', () => {
       const channel = new TelegramChannel('test-token', opts);
       await channel.connect();
 
-      const ctx = createMediaCtx({ caption: 'Look at this' });
+      const ctx = createMediaCtx({
+        caption: 'Look at this',
+        extra: { photo: [{ file_id: 'p1' }] },
+      });
       await triggerMediaMessage('message:photo', ctx);
 
       expect(opts.onMessage).toHaveBeenCalledWith(
@@ -587,7 +622,9 @@ describe('TelegramChannel', () => {
       const channel = new TelegramChannel('test-token', opts);
       await channel.connect();
 
-      const ctx = createMediaCtx({});
+      const ctx = createMediaCtx({
+        extra: { video: { file_id: 'v1', file_size: 100, mime_type: 'video/mp4' } },
+      });
       await triggerMediaMessage('message:video', ctx);
 
       expect(opts.onMessage).toHaveBeenCalledWith(
@@ -601,7 +638,9 @@ describe('TelegramChannel', () => {
       const channel = new TelegramChannel('test-token', opts);
       await channel.connect();
 
-      const ctx = createMediaCtx({});
+      const ctx = createMediaCtx({
+        extra: { voice: { file_id: 'v1' } },
+      });
       await triggerMediaMessage('message:voice', ctx);
 
       expect(opts.onMessage).toHaveBeenCalledWith(
@@ -615,12 +654,14 @@ describe('TelegramChannel', () => {
       const channel = new TelegramChannel('test-token', opts);
       await channel.connect();
 
-      const ctx = createMediaCtx({});
+      const ctx = createMediaCtx({
+        extra: { audio: { file_id: 'a1', mime_type: 'audio/mp3' } },
+      });
       await triggerMediaMessage('message:audio', ctx);
 
       expect(opts.onMessage).toHaveBeenCalledWith(
         'tg:100200300',
-        expect.objectContaining({ content: '[Audio]' }),
+        expect.objectContaining({ content: '[Voice message]' }),
       );
     });
 
@@ -944,6 +985,153 @@ describe('TelegramChannel', () => {
     it('has name "telegram"', () => {
       const channel = new TelegramChannel('test-token', createTestOpts());
       expect(channel.name).toBe('telegram');
+    });
+  });
+
+  // --- Video URL tagging ---
+
+  describe('video URL tagging', () => {
+    it('appends [Video link: URL] when a video URL is in the text', async () => {
+      const { extractVideoLinks } = await import('../video.js');
+      (extractVideoLinks as any).mockReturnValue(['https://youtu.be/abc']);
+
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      const ctx = createTextCtx({ text: 'check https://youtu.be/abc out' });
+      await triggerTextMessage(ctx);
+
+      expect(opts.onMessage).toHaveBeenCalledWith(
+        'tg:100200300',
+        expect.objectContaining({
+          content: expect.stringContaining('[Video link: https://youtu.be/abc — use watch_video tool to analyze]'),
+        }),
+      );
+    });
+
+    it('does not append tag when text has no video URL', async () => {
+      const { extractVideoLinks } = await import('../video.js');
+      (extractVideoLinks as any).mockReturnValue([]);
+
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      const ctx = createTextCtx({ text: 'just a plain message' });
+      await triggerTextMessage(ctx);
+
+      const calls = (opts.onMessage as any).mock.calls;
+      const content = calls[0]?.[1]?.content || '';
+      expect(content).not.toContain('[Video link:');
+    });
+  });
+
+  // --- Video handling ---
+
+  describe('video handling', () => {
+    it('processes video attachment via processVideo', async () => {
+      const mockProcessVideo = vi.mocked(processVideo);
+      mockProcessVideo.mockResolvedValueOnce({
+        content: '[Video: videos/abc.mp4]\n[Transcript: hello]',
+        relativePath: 'videos/abc.mp4',
+      });
+
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      currentBot().api.getFile.mockResolvedValueOnce({
+        file_path: 'videos/abc.mp4',
+      });
+
+      const ctx = createMediaCtx({
+        extra: {
+          video: { file_id: 'vid123', file_size: 1024, mime_type: 'video/mp4' },
+        },
+      });
+      await triggerMediaMessage('message:video', ctx);
+
+      expect(mockProcessVideo).toHaveBeenCalled();
+      expect(opts.onMessage).toHaveBeenCalledWith(
+        'tg:100200300',
+        expect.objectContaining({
+          content: '[Video: videos/abc.mp4]\n[Transcript: hello]',
+        }),
+      );
+    });
+
+    it('rejects video larger than 50MB without downloading', async () => {
+      const mockProcessVideo = vi.mocked(processVideo);
+      mockProcessVideo.mockReset();
+
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      const ctx = createMediaCtx({
+        extra: {
+          video: { file_id: 'big', file_size: 60 * 1024 * 1024 },
+        },
+      });
+      await triggerMediaMessage('message:video', ctx);
+
+      expect(mockProcessVideo).not.toHaveBeenCalled();
+      expect(opts.onMessage).toHaveBeenCalledWith(
+        'tg:100200300',
+        expect.objectContaining({
+          content: expect.stringContaining('too large'),
+        }),
+      );
+    });
+
+    it('also handles video_note and animation', async () => {
+      const mockProcessVideo = vi.mocked(processVideo);
+      mockProcessVideo.mockReset();
+      mockProcessVideo.mockResolvedValue({
+        content: '[Video note: processed]',
+        relativePath: 'videos/vn1.mp4',
+      });
+
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      currentBot().api.getFile.mockResolvedValue({
+        file_path: 'videos/vn1.mp4',
+      });
+
+      const videoNoteCtx = createMediaCtx({
+        extra: {
+          video_note: { file_id: 'vn1', file_size: 100 },
+        },
+      });
+      await triggerMediaMessage('message:video_note', videoNoteCtx);
+
+      const animationCtx = createMediaCtx({
+        extra: {
+          animation: { file_id: 'an1', file_size: 100, mime_type: 'video/mp4' },
+        },
+      });
+      await triggerMediaMessage('message:animation', animationCtx);
+
+      expect(mockProcessVideo).toHaveBeenCalledTimes(2);
+      // First call: video_note → ext 'mp4'
+      expect(mockProcessVideo).toHaveBeenNthCalledWith(
+        1,
+        expect.any(Buffer),
+        expect.any(String),
+        expect.any(String),
+        'mp4',
+      );
+      // Second call: animation → ext 'mp4'
+      expect(mockProcessVideo).toHaveBeenNthCalledWith(
+        2,
+        expect.any(Buffer),
+        expect.any(String),
+        expect.any(String),
+        'mp4',
+      );
     });
   });
 });

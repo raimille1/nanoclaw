@@ -1,0 +1,567 @@
+#!/bin/bash
+# test-env: Ephemeral EC2 test environment manager
+# Spins up temporary spot instances for heavy testing (browser, DB, docker stacks)
+# Auto-terminates after TTL. All AWS resources are cleaned up on destroy.
+set -euo pipefail
+
+STATE_DIR="${TEST_ENV_STATE_DIR:-/workspace/group/.test-env}"
+SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10"
+
+# --- Helpers ---
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+ensure_aws() {
+  command -v aws >/dev/null 2>&1 || die "AWS CLI not found. Install it in the container image."
+  aws sts get-caller-identity >/dev/null 2>&1 || die "AWS credentials not configured. Mount ~/.aws/ into the container or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY."
+}
+
+state_file() {
+  local name="${1:-default}"
+  echo "$STATE_DIR/${name}.json"
+}
+
+load_state() {
+  local name="${1:-default}"
+  local sf
+  sf=$(state_file "$name")
+  [ -f "$sf" ] || die "No active environment '$name'. Run 'test-env launch' first."
+  INSTANCE_ID=$(jq -r '.instance_id' "$sf")
+  PUBLIC_IP=$(jq -r '.public_ip' "$sf")
+  KEY_FILE=$(jq -r '.key_file' "$sf")
+  KEY_NAME=$(jq -r '.key_name' "$sf")
+  SG_ID=$(jq -r '.security_group_id' "$sf")
+  REGION=$(jq -r '.region' "$sf")
+}
+
+detect_region() {
+  # Try: env var -> aws config -> instance metadata -> fail
+  if [ -n "${AWS_DEFAULT_REGION:-}" ]; then
+    echo "$AWS_DEFAULT_REGION"
+  elif [ -n "${AWS_REGION:-}" ]; then
+    echo "$AWS_REGION"
+  elif aws configure get region 2>/dev/null | grep -q .; then
+    aws configure get region
+  else
+    # Try IMDS (works on EC2 host, not inside container typically)
+    local token
+    token=$(curl -sf -m 2 -X PUT "http://169.254.169.254/latest/api/token" \
+      -H "X-aws-ec2-metadata-token-ttl-seconds: 30" 2>/dev/null || true)
+    if [ -n "$token" ]; then
+      curl -sf -m 2 -H "X-aws-ec2-metadata-token: $token" \
+        http://169.254.169.254/latest/meta-data/placement/region 2>/dev/null || true
+    fi
+  fi
+}
+
+get_my_ip() {
+  curl -sf -m 5 http://checkip.amazonaws.com 2>/dev/null || \
+  curl -sf -m 5 http://ifconfig.me 2>/dev/null || \
+  die "Could not determine public IP for security group"
+}
+
+find_ubuntu_ami() {
+  local region="$1"
+  aws ec2 describe-images \
+    --region "$region" \
+    --owners 099720109477 \
+    --filters \
+      "Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*" \
+      "Name=state,Values=available" \
+      "Name=architecture,Values=x86_64" \
+    --query 'Images | sort_by(@, &CreationDate) | [-1].ImageId' \
+    --output text
+}
+
+find_default_vpc() {
+  local region="$1"
+  aws ec2 describe-vpcs \
+    --region "$region" \
+    --filters "Name=is-default,Values=true" \
+    --query 'Vpcs[0].VpcId' \
+    --output text
+}
+
+find_public_subnet() {
+  local region="$1" vpc_id="$2"
+  # Pick a subnet that auto-assigns public IPs, or the first one
+  local subnet
+  subnet=$(aws ec2 describe-subnets \
+    --region "$region" \
+    --filters "Name=vpc-id,Values=$vpc_id" "Name=map-public-ip-on-launch,Values=true" \
+    --query 'Subnets[0].SubnetId' \
+    --output text 2>/dev/null)
+  if [ "$subnet" = "None" ] || [ -z "$subnet" ]; then
+    subnet=$(aws ec2 describe-subnets \
+      --region "$region" \
+      --filters "Name=vpc-id,Values=$vpc_id" \
+      --query 'Subnets[0].SubnetId' \
+      --output text)
+  fi
+  echo "$subnet"
+}
+
+# --- Commands ---
+
+cmd_launch() {
+  local instance_type="t3.large"
+  local ttl=60
+  local region=""
+  local setup_script=""
+  local name="default"
+  local on_demand=false
+  local disk_gb=30
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --type)      instance_type="$2"; shift 2 ;;
+      --ttl)       ttl="$2"; shift 2 ;;
+      --region)    region="$2"; shift 2 ;;
+      --setup)     setup_script="$2"; shift 2 ;;
+      --name)      name="$2"; shift 2 ;;
+      --on-demand) on_demand=true; shift ;;
+      --disk)      disk_gb="$2"; shift 2 ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+
+  ensure_aws
+  mkdir -p "$STATE_DIR"
+
+  # Check for existing environment with this name
+  local sf
+  sf=$(state_file "$name")
+  if [ -f "$sf" ]; then
+    local existing_id
+    existing_id=$(jq -r '.instance_id' "$sf")
+    echo "Environment '$name' already exists (instance: $existing_id)."
+    echo "Run 'test-env destroy --name $name' first, or use a different --name."
+    exit 1
+  fi
+
+  # Detect region
+  if [ -z "$region" ]; then
+    region=$(detect_region)
+    [ -n "$region" ] || die "Could not detect AWS region. Pass --region or set AWS_DEFAULT_REGION."
+  fi
+
+  echo "Launching test environment '$name' in $region..."
+
+  # Generate SSH key pair
+  local key_name="test-env-${name}-$(date +%s)"
+  local key_file="$STATE_DIR/${key_name}"
+  ssh-keygen -t ed25519 -f "$key_file" -N "" -q
+  chmod 600 "$key_file"
+
+  # Import public key to AWS
+  aws ec2 import-key-pair \
+    --region "$region" \
+    --key-name "$key_name" \
+    --public-key-material fileb://"${key_file}.pub" \
+    --output text >/dev/null
+  echo "  SSH key pair created: $key_name"
+
+  # Get public IP for security group
+  local my_ip
+  my_ip=$(get_my_ip)
+
+  # Get VPC and subnet
+  local vpc_id
+  vpc_id=$(find_default_vpc "$region")
+  [ "$vpc_id" != "None" ] && [ -n "$vpc_id" ] || die "No default VPC in $region. Create one or specify a VPC."
+
+  local subnet_id
+  subnet_id=$(find_public_subnet "$region" "$vpc_id")
+
+  # Create security group
+  local sg_name="test-env-${key_name}"
+  local sg_id
+  sg_id=$(aws ec2 create-security-group \
+    --region "$region" \
+    --group-name "$sg_name" \
+    --description "Temporary SG for test-env $name" \
+    --vpc-id "$vpc_id" \
+    --output text --query 'GroupId')
+
+  aws ec2 authorize-security-group-ingress \
+    --region "$region" \
+    --group-id "$sg_id" \
+    --protocol tcp --port 22 \
+    --cidr "${my_ip}/32" >/dev/null
+  echo "  Security group created: $sg_id (SSH from $my_ip)"
+
+  # Find latest Ubuntu 24.04 AMI
+  local ami_id
+  ami_id=$(find_ubuntu_ami "$region")
+  [ "$ami_id" != "None" ] && [ -n "$ami_id" ] || die "Could not find Ubuntu 24.04 AMI in $region."
+  echo "  AMI: $ami_id"
+
+  # Build user-data script
+  local userdata
+  userdata=$(cat <<'USERDATA_BASE'
+#!/bin/bash
+set -ex
+exec > /var/log/test-env-setup.log 2>&1
+
+# Auto-terminate after TTL
+shutdown -P +__TTL_MINUTES__
+
+# Install Docker
+curl -fsSL https://get.docker.com | sh
+usermod -aG docker ubuntu
+
+# Install docker compose plugin
+apt-get install -y docker-compose-v2 2>/dev/null || true
+
+# Install Node.js 22
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+apt-get install -y nodejs
+
+# Install Chromium
+apt-get install -y chromium-browser fonts-liberation fonts-noto-color-emoji 2>/dev/null || \
+  apt-get install -y chromium fonts-liberation fonts-noto-color-emoji 2>/dev/null || true
+
+# Set chromium path
+CHROMIUM_PATH=$(which chromium-browser 2>/dev/null || which chromium 2>/dev/null || echo "/usr/bin/chromium-browser")
+cat >> /etc/environment <<ENVEOF
+AGENT_BROWSER_EXECUTABLE_PATH=$CHROMIUM_PATH
+PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=$CHROMIUM_PATH
+DISPLAY=:99
+ENVEOF
+
+# Install agent-browser globally
+npm install -g agent-browser
+
+# Install PostgreSQL client
+apt-get install -y postgresql-client 2>/dev/null || true
+
+# Install jq
+apt-get install -y jq 2>/dev/null || true
+
+# Signal base setup ready
+touch /tmp/test-env-ready
+USERDATA_BASE
+)
+
+  # Replace TTL placeholder
+  userdata="${userdata//__TTL_MINUTES__/$ttl}"
+
+  # Append custom setup if provided
+  if [ -n "$setup_script" ]; then
+    userdata+="
+
+# --- Custom setup ---
+$setup_script
+touch /tmp/test-env-setup-done
+"
+  fi
+
+  # Build instance launch args
+  local launch_args=(
+    --region "$region"
+    --image-id "$ami_id"
+    --instance-type "$instance_type"
+    --key-name "$key_name"
+    --security-group-ids "$sg_id"
+    --subnet-id "$subnet_id"
+    --instance-initiated-shutdown-behavior terminate
+    --block-device-mappings "[{\"DeviceName\":\"/dev/sda1\",\"Ebs\":{\"VolumeSize\":${disk_gb},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]"
+    --user-data "$userdata"
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=test-env-${name}},{Key=test-env,Value=true},{Key=test-env-name,Value=${name}}]"
+    --associate-public-ip-address
+    --query 'Instances[0].InstanceId'
+    --output text
+  )
+
+  if [ "$on_demand" = false ]; then
+    launch_args+=(--instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time"}}')
+  fi
+
+  local instance_id
+  instance_id=$(aws ec2 run-instances "${launch_args[@]}")
+  echo "  Instance launching: $instance_id (${instance_type}, $([ "$on_demand" = true ] && echo "on-demand" || echo "spot"))"
+
+  # Wait for running
+  echo "  Waiting for instance to start..."
+  aws ec2 wait instance-running --region "$region" --instance-ids "$instance_id"
+
+  # Get public IP
+  local public_ip
+  public_ip=$(aws ec2 describe-instances \
+    --region "$region" \
+    --instance-ids "$instance_id" \
+    --query 'Reservations[0].Instances[0].PublicIpAddress' \
+    --output text)
+
+  [ "$public_ip" != "None" ] && [ -n "$public_ip" ] || die "Instance has no public IP. Check subnet settings."
+
+  # Save state
+  cat > "$sf" <<STATEJSON
+{
+  "instance_id": "$instance_id",
+  "public_ip": "$public_ip",
+  "key_file": "$key_file",
+  "key_name": "$key_name",
+  "security_group_id": "$sg_id",
+  "region": "$region",
+  "ttl_minutes": $ttl,
+  "instance_type": "$instance_type",
+  "launched_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "name": "$name"
+}
+STATEJSON
+
+  # Wait for SSH
+  echo "  Waiting for SSH ($public_ip)..."
+  local ssh_ready=false
+  for i in $(seq 1 30); do
+    if ssh $SSH_OPTS -i "$key_file" ubuntu@"$public_ip" true 2>/dev/null; then
+      ssh_ready=true
+      break
+    fi
+    sleep 5
+  done
+  [ "$ssh_ready" = true ] || die "SSH not available after 150s. Instance may still be starting."
+
+  # Wait for base setup (Docker, Node, Chromium, agent-browser)
+  echo "  Waiting for base setup (Docker, Node, Chromium, agent-browser)..."
+  for i in $(seq 1 60); do
+    if ssh $SSH_OPTS -i "$key_file" ubuntu@"$public_ip" "test -f /tmp/test-env-ready" 2>/dev/null; then
+      break
+    fi
+    if [ $((i % 6)) -eq 0 ]; then
+      echo "    Still setting up... (${i}0s elapsed)"
+    fi
+    sleep 10
+  done
+
+  # Wait for custom setup if provided
+  if [ -n "$setup_script" ]; then
+    echo "  Waiting for custom setup..."
+    for i in $(seq 1 90); do
+      if ssh $SSH_OPTS -i "$key_file" ubuntu@"$public_ip" "test -f /tmp/test-env-setup-done" 2>/dev/null; then
+        break
+      fi
+      if [ $((i % 6)) -eq 0 ]; then
+        echo "    Still running custom setup... (${i}0s elapsed)"
+      fi
+      sleep 10
+    done
+  fi
+
+  echo ""
+  echo "Test environment '$name' is ready!"
+  echo "  Instance: $instance_id"
+  echo "  IP:       $public_ip"
+  echo "  Type:     $instance_type"
+  echo "  TTL:      ${ttl} minutes (auto-terminates at $(date -u -d "+${ttl} minutes" +%H:%M 2>/dev/null || echo "~$ttl min from now") UTC)"
+  echo "  Region:   $region"
+  echo ""
+  echo "Usage:"
+  echo "  test-env run \"agent-browser open http://localhost:3000\""
+  echo "  test-env run \"docker ps\""
+  echo "  test-env destroy"
+}
+
+cmd_run() {
+  local name="default"
+  if [ "${1:-}" = "--name" ]; then
+    name="$2"; shift 2
+  fi
+
+  [ $# -gt 0 ] || die "Usage: test-env run [--name <name>] <command>"
+
+  load_state "$name"
+
+  # Source environment on the remote for agent-browser paths
+  ssh $SSH_OPTS -i "$KEY_FILE" ubuntu@"$PUBLIC_IP" \
+    "source /etc/environment 2>/dev/null; export AGENT_BROWSER_EXECUTABLE_PATH PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH DISPLAY; $*"
+}
+
+cmd_upload() {
+  local name="default"
+  if [ "${1:-}" = "--name" ]; then
+    name="$2"; shift 2
+  fi
+
+  [ $# -ge 2 ] || die "Usage: test-env upload [--name <name>] <local-path> <remote-path>"
+  local local_path="$1" remote_path="$2"
+
+  load_state "$name"
+  scp $SSH_OPTS -i "$KEY_FILE" -r "$local_path" ubuntu@"$PUBLIC_IP":"$remote_path"
+  echo "Uploaded $local_path -> $remote_path"
+}
+
+cmd_download() {
+  local name="default"
+  if [ "${1:-}" = "--name" ]; then
+    name="$2"; shift 2
+  fi
+
+  [ $# -ge 2 ] || die "Usage: test-env download [--name <name>] <remote-path> <local-path>"
+  local remote_path="$1" local_path="$2"
+
+  load_state "$name"
+  scp $SSH_OPTS -i "$KEY_FILE" -r ubuntu@"$PUBLIC_IP":"$remote_path" "$local_path"
+  echo "Downloaded $remote_path -> $local_path"
+}
+
+cmd_status() {
+  local name="default"
+  if [ "${1:-}" = "--name" ]; then
+    name="$2"; shift 2
+  fi
+
+  load_state "$name"
+
+  local state
+  state=$(aws ec2 describe-instances \
+    --region "$REGION" \
+    --instance-ids "$INSTANCE_ID" \
+    --query 'Reservations[0].Instances[0].State.Name' \
+    --output text 2>/dev/null || echo "unknown")
+
+  local launched_at ttl_minutes
+  launched_at=$(jq -r '.launched_at' "$(state_file "$name")")
+  ttl_minutes=$(jq -r '.ttl_minutes' "$(state_file "$name")")
+  local instance_type
+  instance_type=$(jq -r '.instance_type' "$(state_file "$name")")
+
+  echo "Environment: $name"
+  echo "  Instance:  $INSTANCE_ID ($state)"
+  echo "  IP:        $PUBLIC_IP"
+  echo "  Type:      $instance_type"
+  echo "  Launched:  $launched_at"
+  echo "  TTL:       ${ttl_minutes} minutes"
+  echo "  Region:    $REGION"
+
+  if [ "$state" = "running" ]; then
+    echo ""
+    echo "Remote resource usage:"
+    ssh $SSH_OPTS -i "$KEY_FILE" ubuntu@"$PUBLIC_IP" \
+      "echo '  Memory:' && free -h | grep Mem | awk '{print \"    Total:\", \$2, \" Used:\", \$3, \" Free:\", \$4}' && echo '  Docker:' && docker ps --format '    {{.Names}}: {{.Status}}' 2>/dev/null || echo '    Docker not ready yet'" 2>/dev/null || echo "  (SSH not available)"
+  fi
+}
+
+cmd_destroy() {
+  local name="default"
+  if [ "${1:-}" = "--name" ]; then
+    name="$2"; shift 2
+  fi
+
+  local sf
+  sf=$(state_file "$name")
+  [ -f "$sf" ] || die "No active environment '$name'."
+
+  load_state "$name"
+
+  echo "Destroying test environment '$name'..."
+
+  # Terminate instance
+  echo "  Terminating instance $INSTANCE_ID..."
+  aws ec2 terminate-instances \
+    --region "$REGION" \
+    --instance-ids "$INSTANCE_ID" >/dev/null 2>&1 || true
+
+  # Wait for termination (with timeout)
+  echo "  Waiting for termination..."
+  aws ec2 wait instance-terminated \
+    --region "$REGION" \
+    --instance-ids "$INSTANCE_ID" 2>/dev/null || true
+
+  # Delete key pair
+  echo "  Deleting key pair $KEY_NAME..."
+  aws ec2 delete-key-pair \
+    --region "$REGION" \
+    --key-name "$KEY_NAME" 2>/dev/null || true
+
+  # Delete security group (may need a few seconds after instance termination)
+  echo "  Deleting security group $SG_ID..."
+  local sg_deleted=false
+  for i in $(seq 1 6); do
+    if aws ec2 delete-security-group \
+      --region "$REGION" \
+      --group-id "$SG_ID" 2>/dev/null; then
+      sg_deleted=true
+      break
+    fi
+    sleep 5
+  done
+  [ "$sg_deleted" = true ] || echo "  Warning: Could not delete security group $SG_ID (may need manual cleanup)"
+
+  # Clean up local files
+  rm -f "$KEY_FILE" "${KEY_FILE}.pub" "$sf"
+
+  echo "Test environment '$name' destroyed."
+}
+
+cmd_destroy_all() {
+  mkdir -p "$STATE_DIR"
+  local found=false
+  for sf in "$STATE_DIR"/*.json; do
+    [ -f "$sf" ] || continue
+    found=true
+    local name
+    name=$(jq -r '.name' "$sf")
+    cmd_destroy --name "$name" || true
+  done
+  [ "$found" = true ] || echo "No active test environments."
+}
+
+cmd_list() {
+  mkdir -p "$STATE_DIR"
+  local found=false
+  for sf in "$STATE_DIR"/*.json; do
+    [ -f "$sf" ] || continue
+    found=true
+    local name instance_id public_ip instance_type launched_at ttl
+    name=$(jq -r '.name' "$sf")
+    instance_id=$(jq -r '.instance_id' "$sf")
+    public_ip=$(jq -r '.public_ip' "$sf")
+    instance_type=$(jq -r '.instance_type' "$sf")
+    launched_at=$(jq -r '.launched_at' "$sf")
+    ttl=$(jq -r '.ttl_minutes' "$sf")
+    echo "$name: $instance_id ($instance_type) @ $public_ip — launched $launched_at, TTL ${ttl}m"
+  done
+  [ "$found" = true ] || echo "No active test environments."
+}
+
+usage() {
+  cat <<EOF
+test-env: Ephemeral EC2 test environment manager
+
+Commands:
+  launch [options]                    Launch a new test environment
+  run [--name <n>] <command>          Run a command on the remote instance
+  upload [--name <n>] <src> <dst>     Upload files to the instance
+  download [--name <n>] <src> <dst>   Download files from the instance
+  status [--name <n>]                 Check environment status
+  destroy [--name <n>]                Terminate and clean up
+  destroy-all                         Destroy all active environments
+  list                                List active environments
+
+Launch options:
+  --type <type>     Instance type (default: t3.large)
+  --ttl <minutes>   Auto-terminate after N minutes (default: 60)
+  --region <region> AWS region (default: auto-detect)
+  --setup <script>  Shell commands to run after base setup
+  --name <name>     Environment name (default: "default")
+  --on-demand       Use on-demand pricing instead of spot
+  --disk <gb>       Root volume size in GB (default: 30)
+EOF
+}
+
+# --- Main ---
+
+case "${1:-}" in
+  launch)      shift; cmd_launch "$@" ;;
+  run)         shift; cmd_run "$@" ;;
+  upload)      shift; cmd_upload "$@" ;;
+  download)    shift; cmd_download "$@" ;;
+  status)      shift; cmd_status "$@" ;;
+  destroy)     shift; cmd_destroy "$@" ;;
+  destroy-all) shift; cmd_destroy_all "$@" ;;
+  list)        shift; cmd_list "$@" ;;
+  -h|--help)   usage ;;
+  *)           usage; exit 1 ;;
+esac

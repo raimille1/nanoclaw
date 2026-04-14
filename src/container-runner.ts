@@ -3,6 +3,7 @@
  * Spawns agent execution in containers and handles IPC
  */
 import { ChildProcess, spawn } from 'child_process';
+import { reportExtraUsageFromStderr } from './usage-guard.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -17,6 +18,7 @@ import {
   ONECLI_URL,
   TIMEZONE,
 } from './config.js';
+import { ensureGmailTokensFresh } from './gmail-auth.js';
 import { resolveGroupFolderPath, resolveGroupIpcPath } from './group-folder.js';
 import { logger } from './logger.js';
 import {
@@ -44,6 +46,8 @@ export interface ContainerInput {
   isScheduledTask?: boolean;
   assistantName?: string;
   script?: string;
+  imageAttachments?: Array<{ relativePath: string; mediaType: string }>;
+  model?: string;
 }
 
 export interface ContainerOutput {
@@ -51,6 +55,7 @@ export interface ContainerOutput {
   result: string | null;
   newSessionId?: string;
   error?: string;
+  tokenUsage?: { inputTokens: number; outputTokens: number };
 }
 
 interface VolumeMount {
@@ -166,14 +171,35 @@ function buildVolumeMounts(
     readonly: false,
   });
 
-  // Gmail credentials directory (for Gmail MCP inside the container)
+  // AWS credentials directory (for test-environment skill — EC2 lifecycle)
+  // Mount ~/.aws if it exists (static credentials / config).
   const homeDir = os.homedir();
+  const awsDir = path.join(homeDir, '.aws');
+  if (fs.existsSync(awsDir)) {
+    mounts.push({
+      hostPath: awsDir,
+      containerPath: '/home/node/.aws',
+      readonly: true,
+    });
+  }
+
+  // Gmail credentials directory (for Gmail MCP inside the container)
   const gmailDir = path.join(homeDir, '.gmail-mcp');
   if (fs.existsSync(gmailDir)) {
     mounts.push({
       hostPath: gmailDir,
       containerPath: '/home/node/.gmail-mcp',
       readonly: false, // MCP may need to refresh OAuth tokens
+    });
+  }
+
+  // Google service account credentials (for Google Sheets Python scripts inside the container)
+  const googleSaDir = path.join(homeDir, '.google-service-account');
+  if (fs.existsSync(googleSaDir)) {
+    mounts.push({
+      hostPath: googleSaDir,
+      containerPath: '/home/node/.google-service-account',
+      readonly: true,
     });
   }
 
@@ -232,6 +258,15 @@ function buildVolumeMounts(
     mounts.push(...validatedMounts);
   }
 
+  // Docker socket access — main group only, opt-in via containerConfig.dockerAccess
+  if (isMain && group.containerConfig?.dockerAccess === true) {
+    mounts.push({
+      hostPath: '/var/run/docker.sock',
+      containerPath: '/var/run/docker.sock',
+      readonly: false,
+    });
+  }
+
   return mounts;
 }
 
@@ -239,6 +274,7 @@ async function buildContainerArgs(
   mounts: VolumeMount[],
   containerName: string,
   agentIdentifier?: string,
+  dockerAccess?: boolean,
 ): Promise<string[]> {
   const args: string[] = ['run', '-i', '--rm', '--name', containerName];
 
@@ -260,6 +296,77 @@ async function buildContainerArgs(
     );
   }
 
+  // Inject AWS credentials into the container for the test-environment skill.
+  // Instance profile credentials come from IMDS, which isn't reachable from
+  // containers on bridge networking, so we fetch them on the host and pass
+  // them as env vars. Falls back to static env vars if IMDS is unavailable.
+  if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
+    // Static credentials from environment
+    args.push('-e', `AWS_ACCESS_KEY_ID=${process.env.AWS_ACCESS_KEY_ID}`);
+    args.push(
+      '-e',
+      `AWS_SECRET_ACCESS_KEY=${process.env.AWS_SECRET_ACCESS_KEY}`,
+    );
+    if (process.env.AWS_SESSION_TOKEN) {
+      args.push('-e', `AWS_SESSION_TOKEN=${process.env.AWS_SESSION_TOKEN}`);
+    }
+    if (process.env.AWS_DEFAULT_REGION) {
+      args.push('-e', `AWS_DEFAULT_REGION=${process.env.AWS_DEFAULT_REGION}`);
+    }
+  } else {
+    // Try IMDS instance profile credentials
+    try {
+      const { execSync } = await import('child_process');
+      const imdsToken = execSync(
+        'curl -sf -m 2 -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300"',
+        { encoding: 'utf8' },
+      ).trim();
+      if (imdsToken) {
+        const curlH = `curl -sf -m 2 -H "X-aws-ec2-metadata-token: ${imdsToken}"`;
+        const region = execSync(
+          `${curlH} http://169.254.169.254/latest/meta-data/placement/region`,
+          { encoding: 'utf8' },
+        ).trim();
+        const roleName = execSync(
+          `${curlH} http://169.254.169.254/latest/meta-data/iam/security-credentials/`,
+          { encoding: 'utf8' },
+        ).trim();
+        if (roleName) {
+          const creds = JSON.parse(
+            execSync(
+              `${curlH} http://169.254.169.254/latest/meta-data/iam/security-credentials/${roleName}`,
+              { encoding: 'utf8' },
+            ),
+          );
+          args.push('-e', `AWS_ACCESS_KEY_ID=${creds.AccessKeyId}`);
+          args.push('-e', `AWS_SECRET_ACCESS_KEY=${creds.SecretAccessKey}`);
+          args.push('-e', `AWS_SESSION_TOKEN=${creds.Token}`);
+          args.push('-e', `AWS_DEFAULT_REGION=${region}`);
+          logger.info(
+            { containerName, role: roleName },
+            'Injected AWS instance profile credentials',
+          );
+        }
+      }
+    } catch {
+      // No IMDS available — AWS skills will be unavailable
+      logger.debug(
+        { containerName },
+        'No AWS credentials available (no IMDS or env vars)',
+      );
+    }
+  }
+
+  // Pass image API keys if configured on the host
+  for (const key of [
+    'FAL_KEY',
+    'OPENAI_API_KEY',
+    'REPLICATE_API_TOKEN',
+    'GITHUB_TOKEN',
+  ]) {
+    if (process.env[key]) args.push('-e', `${key}=${process.env[key]}`);
+  }
+
   // Runtime-specific args for host gateway resolution
   args.push(...hostGatewayArgs());
 
@@ -271,6 +378,18 @@ async function buildContainerArgs(
   if (hostUid != null && hostUid !== 0 && hostUid !== 1000) {
     args.push('--user', `${hostUid}:${hostGid}`);
     args.push('-e', 'HOME=/home/node');
+  }
+
+  // Grant the container process access to the Docker socket via its host GID.
+  // The socket is typically root:docker (660), so the container user needs to
+  // join that group — we read the GID dynamically to avoid hardcoding it.
+  if (dockerAccess) {
+    try {
+      const socketStat = fs.statSync('/var/run/docker.sock');
+      args.push('--group-add', String(socketStat.gid));
+    } catch (err) {
+      logger.warn({ err }, 'Could not stat Docker socket for --group-add');
+    }
   }
 
   for (const mount of mounts) {
@@ -297,6 +416,9 @@ export async function runContainerAgent(
   const groupDir = resolveGroupFolderPath(group.folder);
   fs.mkdirSync(groupDir, { recursive: true });
 
+  // Pre-refresh Gmail tokens so the container starts with valid credentials
+  await ensureGmailTokensFresh();
+
   const mounts = buildVolumeMounts(group, input.isMain);
   const safeName = group.folder.replace(/[^a-zA-Z0-9-]/g, '-');
   const containerName = `nanoclaw-${safeName}-${Date.now()}`;
@@ -308,6 +430,7 @@ export async function runContainerAgent(
     mounts,
     containerName,
     agentIdentifier,
+    input.isMain && group.containerConfig?.dockerAccess === true,
   );
 
   logger.debug(
@@ -512,6 +635,9 @@ export async function runContainerAgent(
         });
         return;
       }
+
+      // Scan stderr for extra-usage messages from the Claude CLI
+      reportExtraUsageFromStderr(stderr);
 
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       const logFile = path.join(logsDir, `container-${timestamp}.log`);
