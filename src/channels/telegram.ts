@@ -277,7 +277,103 @@ export class TelegramChannel implements Channel {
         is_from_me: false,
       });
     });
-    this.bot.on('message:video', (ctx) => storeNonText(ctx, '[Video]'));
+    const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+
+    const handleVideo = async (
+      ctx: any,
+      fileId: string,
+      fileSize: number | undefined,
+      ext: string,
+      label: string,
+    ) => {
+      const chatJid = `tg:${ctx.chat.id}`;
+      const group = this.opts.registeredGroups()[chatJid];
+      if (!group) return;
+
+      const timestamp = new Date(ctx.message.date * 1000).toISOString();
+      const senderName =
+        ctx.from?.first_name ||
+        ctx.from?.username ||
+        ctx.from?.id?.toString() ||
+        'Unknown';
+      const captionText = ctx.message.caption || '';
+      const isGroup =
+        ctx.chat.type === 'group' || ctx.chat.type === 'supergroup';
+
+      this.opts.onChatMetadata(chatJid, timestamp, undefined, 'telegram', isGroup);
+
+      const baseMessage = {
+        id: ctx.message.message_id.toString(),
+        chat_jid: chatJid,
+        sender: ctx.from?.id?.toString() || '',
+        sender_name: senderName,
+        timestamp,
+        is_from_me: false,
+      };
+
+      // Reject oversize before downloading
+      if (fileSize && fileSize > MAX_VIDEO_BYTES) {
+        this.opts.onMessage(chatJid, {
+          ...baseMessage,
+          content: `[${label}: too large — max 50MB/10min]${captionText ? ' ' + captionText : ''}`,
+        });
+        return;
+      }
+
+      let content = `[${label}]${captionText ? ' ' + captionText : ''}`;
+      try {
+        const { processVideo } = await import('../video.js');
+        const file = await this.bot!.api.getFile(fileId);
+        if (file.file_path) {
+          const url = `https://api.telegram.org/file/bot${this.botToken}/${file.file_path}`;
+          const buffer = await downloadHttps(url);
+          const groupDir = resolveGroupFolderPath(group.folder);
+          const processed = await processVideo(buffer, groupDir, captionText, ext);
+          if (processed) {
+            content = processed.content;
+            logger.info(
+              { chatJid, path: processed.relativePath },
+              `Telegram ${label.toLowerCase()} processed`,
+            );
+          }
+        }
+      } catch (err) {
+        logger.warn(
+          { chatJid, err },
+          `Telegram ${label.toLowerCase()} processing failed, using placeholder`,
+        );
+      }
+
+      this.opts.onMessage(chatJid, { ...baseMessage, content });
+    };
+
+    this.bot.on('message:video', (ctx) =>
+      handleVideo(
+        ctx,
+        ctx.message.video.file_id,
+        ctx.message.video.file_size,
+        (ctx.message.video.mime_type?.split('/')[1]) || 'mp4',
+        'Video',
+      ),
+    );
+    this.bot.on('message:video_note', (ctx) =>
+      handleVideo(
+        ctx,
+        ctx.message.video_note.file_id,
+        ctx.message.video_note.file_size,
+        'mp4',
+        'Video note',
+      ),
+    );
+    this.bot.on('message:animation', (ctx) =>
+      handleVideo(
+        ctx,
+        ctx.message.animation.file_id,
+        ctx.message.animation.file_size,
+        (ctx.message.animation.mime_type?.split('/')[1]) || 'mp4',
+        'Animation',
+      ),
+    );
 
     // Voice and audio: download, save, and transcribe via global audio module
     const handleAudio = async (ctx: any, fileId: string, ext: string) => {
