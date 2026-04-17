@@ -102,11 +102,17 @@ vi.mock('child_process', async () => {
         return new EventEmitter();
       },
     ),
+    // Block the real IMDS path so env-file tests don't pick up AWS creds
+    // from the host EC2 instance profile.
+    execSync: vi.fn(() => {
+      throw new Error('execSync disabled in test');
+    }),
   };
 });
 
 import { runContainerAgent, ContainerOutput } from './container-runner.js';
 import type { RegisteredGroup } from './types.js';
+import * as childProcess from 'child_process';
 
 const testGroup: RegisteredGroup = {
   name: 'Test Group',
@@ -197,6 +203,102 @@ describe('container-runner timeout behavior', () => {
     expect(result.status).toBe('error');
     expect(result.error).toContain('timed out');
     expect(onOutput).not.toHaveBeenCalled();
+  });
+
+  it('writes secret env vars to --env-file, not command-line flags', async () => {
+    const secret = 'sk-test-do-not-leak-to-ps-aux';
+    const prevOpenAI = process.env.OPENAI_API_KEY;
+    const prevFal = process.env.FAL_KEY;
+    const prevGithub = process.env.GITHUB_TOKEN;
+    const prevReplicate = process.env.REPLICATE_API_TOKEN;
+    const prevAwsAk = process.env.AWS_ACCESS_KEY_ID;
+    const prevAwsSk = process.env.AWS_SECRET_ACCESS_KEY;
+    process.env.OPENAI_API_KEY = secret;
+    delete process.env.FAL_KEY;
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.REPLICATE_API_TOKEN;
+    delete process.env.AWS_ACCESS_KEY_ID;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+
+    try {
+      const spawnMock = vi.mocked(childProcess.spawn);
+      spawnMock.mockClear();
+
+      const resultPromise = runContainerAgent(
+        testGroup,
+        testInput,
+        () => {},
+        vi.fn(async () => {}),
+      );
+
+      emitOutputMarker(fakeProc, { status: 'success', result: 'ok' });
+      await vi.advanceTimersByTimeAsync(10);
+      fakeProc.emit('close', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      await resultPromise;
+
+      const spawnArgs = spawnMock.mock.calls[0][1] as string[];
+      const joined = spawnArgs.join(' ');
+      expect(joined).not.toContain(secret);
+      expect(joined).not.toContain('OPENAI_API_KEY=');
+      expect(spawnArgs).toContain('--env-file');
+      const envFileIdx = spawnArgs.indexOf('--env-file');
+      const envFilePath = spawnArgs[envFileIdx + 1];
+      expect(envFilePath).toMatch(/nanoclaw-env-/);
+    } finally {
+      if (prevOpenAI === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAI;
+      if (prevFal !== undefined) process.env.FAL_KEY = prevFal;
+      if (prevGithub !== undefined) process.env.GITHUB_TOKEN = prevGithub;
+      if (prevReplicate !== undefined)
+        process.env.REPLICATE_API_TOKEN = prevReplicate;
+      if (prevAwsAk !== undefined) process.env.AWS_ACCESS_KEY_ID = prevAwsAk;
+      if (prevAwsSk !== undefined) process.env.AWS_SECRET_ACCESS_KEY = prevAwsSk;
+    }
+  });
+
+  it('omits --env-file when no secret env vars are configured', async () => {
+    const prevOpenAI = process.env.OPENAI_API_KEY;
+    const prevFal = process.env.FAL_KEY;
+    const prevGithub = process.env.GITHUB_TOKEN;
+    const prevReplicate = process.env.REPLICATE_API_TOKEN;
+    const prevAwsAk = process.env.AWS_ACCESS_KEY_ID;
+    const prevAwsSk = process.env.AWS_SECRET_ACCESS_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.FAL_KEY;
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.REPLICATE_API_TOKEN;
+    delete process.env.AWS_ACCESS_KEY_ID;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+
+    try {
+      const spawnMock = vi.mocked(childProcess.spawn);
+      spawnMock.mockClear();
+
+      const resultPromise = runContainerAgent(
+        testGroup,
+        testInput,
+        () => {},
+        vi.fn(async () => {}),
+      );
+
+      emitOutputMarker(fakeProc, { status: 'success', result: 'ok' });
+      await vi.advanceTimersByTimeAsync(10);
+      fakeProc.emit('close', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      await resultPromise;
+
+      const spawnArgs = spawnMock.mock.calls[0][1] as string[];
+      expect(spawnArgs).not.toContain('--env-file');
+    } finally {
+      if (prevOpenAI !== undefined) process.env.OPENAI_API_KEY = prevOpenAI;
+      if (prevFal !== undefined) process.env.FAL_KEY = prevFal;
+      if (prevGithub !== undefined) process.env.GITHUB_TOKEN = prevGithub;
+      if (prevReplicate !== undefined)
+        process.env.REPLICATE_API_TOKEN = prevReplicate;
+      if (prevAwsAk !== undefined) process.env.AWS_ACCESS_KEY_ID = prevAwsAk;
+      if (prevAwsSk !== undefined) process.env.AWS_SECRET_ACCESS_KEY = prevAwsSk;
+    }
   });
 
   it('normal exit after output resolves as success', async () => {

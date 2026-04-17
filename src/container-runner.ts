@@ -277,7 +277,7 @@ async function buildContainerArgs(
   containerName: string,
   agentIdentifier?: string,
   dockerAccess?: boolean,
-): Promise<string[]> {
+): Promise<{ args: string[]; envFilePath?: string }> {
   const args: string[] = ['run', '-i', '--rm', '--name', containerName];
 
   // Pass host timezone so container's local time matches the user's
@@ -298,22 +298,23 @@ async function buildContainerArgs(
     );
   }
 
+  // Secret env vars are written to a mode-0600 env-file and passed via
+  // --env-file so they don't appear on the container's command line
+  // (visible to `ps`, `systemctl status`, /proc/PID/cmdline).
+  const secretEnv: Record<string, string> = {};
+
   // Inject AWS credentials into the container for the test-environment skill.
   // Instance profile credentials come from IMDS, which isn't reachable from
   // containers on bridge networking, so we fetch them on the host and pass
-  // them as env vars. Falls back to static env vars if IMDS is unavailable.
+  // them via --env-file. Falls back to static env vars if IMDS is unavailable.
   if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
-    // Static credentials from environment
-    args.push('-e', `AWS_ACCESS_KEY_ID=${process.env.AWS_ACCESS_KEY_ID}`);
-    args.push(
-      '-e',
-      `AWS_SECRET_ACCESS_KEY=${process.env.AWS_SECRET_ACCESS_KEY}`,
-    );
+    secretEnv.AWS_ACCESS_KEY_ID = process.env.AWS_ACCESS_KEY_ID;
+    secretEnv.AWS_SECRET_ACCESS_KEY = process.env.AWS_SECRET_ACCESS_KEY;
     if (process.env.AWS_SESSION_TOKEN) {
-      args.push('-e', `AWS_SESSION_TOKEN=${process.env.AWS_SESSION_TOKEN}`);
+      secretEnv.AWS_SESSION_TOKEN = process.env.AWS_SESSION_TOKEN;
     }
     if (process.env.AWS_DEFAULT_REGION) {
-      args.push('-e', `AWS_DEFAULT_REGION=${process.env.AWS_DEFAULT_REGION}`);
+      secretEnv.AWS_DEFAULT_REGION = process.env.AWS_DEFAULT_REGION;
     }
   } else {
     // Try IMDS instance profile credentials
@@ -340,10 +341,10 @@ async function buildContainerArgs(
               { encoding: 'utf8' },
             ),
           );
-          args.push('-e', `AWS_ACCESS_KEY_ID=${creds.AccessKeyId}`);
-          args.push('-e', `AWS_SECRET_ACCESS_KEY=${creds.SecretAccessKey}`);
-          args.push('-e', `AWS_SESSION_TOKEN=${creds.Token}`);
-          args.push('-e', `AWS_DEFAULT_REGION=${region}`);
+          secretEnv.AWS_ACCESS_KEY_ID = creds.AccessKeyId;
+          secretEnv.AWS_SECRET_ACCESS_KEY = creds.SecretAccessKey;
+          secretEnv.AWS_SESSION_TOKEN = creds.Token;
+          secretEnv.AWS_DEFAULT_REGION = region;
           logger.info(
             { containerName, role: roleName },
             'Injected AWS instance profile credentials',
@@ -366,7 +367,19 @@ async function buildContainerArgs(
     'REPLICATE_API_TOKEN',
     'GITHUB_TOKEN',
   ]) {
-    if (process.env[key]) args.push('-e', `${key}=${process.env[key]}`);
+    if (process.env[key]) secretEnv[key] = process.env[key]!;
+  }
+
+  let envFilePath: string | undefined;
+  const secretKeys = Object.keys(secretEnv);
+  if (secretKeys.length > 0) {
+    // Prefer XDG_RUNTIME_DIR (systemd per-user tmpfs, cleared on logout) over /tmp.
+    const runtimeDir = process.env.XDG_RUNTIME_DIR || os.tmpdir();
+    envFilePath = path.join(runtimeDir, `nanoclaw-env-${containerName}`);
+    const body =
+      secretKeys.map((k) => `${k}=${secretEnv[k]}`).join('\n') + '\n';
+    fs.writeFileSync(envFilePath, body, { mode: 0o600 });
+    args.push('--env-file', envFilePath);
   }
 
   // Runtime-specific args for host gateway resolution
@@ -404,7 +417,7 @@ async function buildContainerArgs(
 
   args.push(CONTAINER_IMAGE);
 
-  return args;
+  return { args, envFilePath };
 }
 
 export async function runContainerAgent(
@@ -428,12 +441,26 @@ export async function runContainerAgent(
   const agentIdentifier = input.isMain
     ? undefined
     : group.folder.toLowerCase().replace(/_/g, '-');
-  const containerArgs = await buildContainerArgs(
+  const { args: containerArgs, envFilePath } = await buildContainerArgs(
     mounts,
     containerName,
     agentIdentifier,
     group.containerConfig?.dockerAccess === true,
   );
+
+  // Unlink the temp env-file once it's no longer needed. Docker reads it at
+  // arg-parse time, so we can safely remove it as soon as the container exits.
+  const cleanupEnvFile = () => {
+    if (!envFilePath) return;
+    try {
+      fs.unlinkSync(envFilePath);
+    } catch (err) {
+      const errno = (err as NodeJS.ErrnoException).code;
+      if (errno !== 'ENOENT') {
+        logger.warn({ envFilePath, err }, 'Failed to remove container env file');
+      }
+    }
+  };
 
   logger.debug(
     {
@@ -589,6 +616,7 @@ export async function runContainerAgent(
 
     container.on('close', (code) => {
       clearTimeout(timeout);
+      cleanupEnvFile();
       const duration = Date.now() - startTime;
 
       if (timedOut) {
@@ -797,6 +825,7 @@ export async function runContainerAgent(
 
     container.on('error', (err) => {
       clearTimeout(timeout);
+      cleanupEnvFile();
       logger.error(
         { group: group.name, containerName, error: err },
         'Container spawn error',
