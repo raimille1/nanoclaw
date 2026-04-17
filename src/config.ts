@@ -18,6 +18,10 @@ export const ASSISTANT_HAS_OWN_NUMBER =
   (process.env.ASSISTANT_HAS_OWN_NUMBER ||
     envConfig.ASSISTANT_HAS_OWN_NUMBER) === 'true';
 export const POLL_INTERVAL = 2000;
+// Quiet period before a burst of new messages is handed to the agent.
+// Lets users send several messages in a row without the agent firing on the first
+// one and missing later context. Combined with POLL_INTERVAL, observed delay is ~5–7s.
+export const MESSAGE_QUIET_PERIOD = 5000;
 export const SCHEDULER_POLL_INTERVAL = 60000;
 
 // Absolute paths needed for container mounts

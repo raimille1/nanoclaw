@@ -10,6 +10,7 @@ import {
   GROUPS_DIR,
   IDLE_TIMEOUT,
   MAX_MESSAGES_PER_PROMPT,
+  MESSAGE_QUIET_PERIOD,
   ONECLI_URL,
   POLL_INTERVAL,
   TIMEZONE,
@@ -30,6 +31,7 @@ import {
   ensureContainerRuntimeRunning,
 } from './container-runtime.js';
 import {
+  clearSession,
   getAllChats,
   getAllRegisteredGroups,
   getAllSessions,
@@ -498,9 +500,41 @@ async function runAgent(
   let capturedTokenUsage:
     | { inputTokens: number; outputTokens: number }
     | undefined;
+  // Guard against a bloated session quietly looping on context-exhaustion:
+  // if the API rejects the prompt upstream (0 in/0 out tokens + the literal
+  // "Prompt is too long" result), reset the session once, close stdin so the
+  // current container winds down, and send the user a single notice instead
+  // of letting the error text be delivered as the agent's reply.
+  let contextExhausted = false;
   const trackingOnOutput = onOutput
     ? async (output: ContainerOutput) => {
         if (output.tokenUsage) capturedTokenUsage = output.tokenUsage;
+
+        const u = output.tokenUsage;
+        if (
+          !contextExhausted &&
+          output.result === 'Prompt is too long' &&
+          u?.inputTokens === 0 &&
+          u?.outputTokens === 0
+        ) {
+          contextExhausted = true;
+          logger.warn(
+            { group: group.name, sessionId: sessions[group.folder] },
+            'Context window exhausted — resetting session',
+          );
+          clearSession(group.folder);
+          delete sessions[group.folder];
+          queue.closeStdin(chatJid);
+          const channel = findChannel(channels, chatJid);
+          if (channel) {
+            await channel.sendMessage(
+              chatJid,
+              'Conversation history exceeded the model context window. Started a fresh session — prior messages are preserved on disk.',
+            );
+          }
+          return;
+        }
+
         await onOutput(output);
       }
     : undefined;
@@ -607,6 +641,16 @@ async function startMessageLoop(): Promise<void> {
       );
 
       if (messages.length > 0) {
+        // Quiet-period gate: wait for the burst to settle so a single user
+        // typing several messages in a row gets handed to the agent as one
+        // batch instead of firing on the first message.
+        const newestAgeMs =
+          Date.now() - Date.parse(messages[messages.length - 1].timestamp);
+        if (newestAgeMs < MESSAGE_QUIET_PERIOD) {
+          await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL));
+          continue;
+        }
+
         logger.info({ count: messages.length }, 'New messages');
 
         // Advance the "seen" cursor for all messages immediately
