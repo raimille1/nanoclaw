@@ -258,8 +258,10 @@ function buildVolumeMounts(
     mounts.push(...validatedMounts);
   }
 
-  // Docker socket access — main group only, opt-in via containerConfig.dockerAccess
-  if (isMain && group.containerConfig?.dockerAccess === true) {
+  // Docker socket access — opt-in per group via containerConfig.dockerAccess.
+  // Mounting the socket grants root-equivalent access to the host, so only
+  // enable for groups you fully trust. `isMain` is no longer required.
+  if (group.containerConfig?.dockerAccess === true) {
     mounts.push({
       hostPath: '/var/run/docker.sock',
       containerPath: '/var/run/docker.sock',
@@ -430,7 +432,7 @@ export async function runContainerAgent(
     mounts,
     containerName,
     agentIdentifier,
-    input.isMain && group.containerConfig?.dockerAccess === true,
+    group.containerConfig?.dockerAccess === true,
   );
 
   logger.debug(

@@ -30,8 +30,8 @@ export interface AllowedRoot {
 export interface ContainerConfig {
   additionalMounts?: AdditionalMount[];
   timeout?: number; // Default: 300000 (5 minutes)
-  dockerAccess?: boolean; // Mount Docker socket for Docker-in-Docker capability (main group only)
-  model?: string; // Claude model to use (e.g. 'claude-opus-4-6', 'claude-sonnet-4-6')
+  dockerAccess?: boolean; // Mount Docker socket for Docker-in-Docker capability. Grants root-equivalent host access — opt in only for trusted groups.
+  model?: string; // Claude model to use (e.g. 'claude-opus-4-7', 'claude-sonnet-4-6')
 }
 
 export interface RegisteredGroup {
