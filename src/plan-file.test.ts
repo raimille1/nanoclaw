@@ -65,4 +65,46 @@ describe('plan file I/O', () => {
     const p = planFilePathFromGroupDir('/group', 'abc');
     expect(p).toBe('/group/tasks/abc/plan.md');
   });
+
+  it('handles $ characters in progress/next notes without regex interpretation', () => {
+    const p = planFilePathFromGroupDir(tmpDir, 'lt-dollar');
+    writeInitialPlan(p, {
+      goal: 'g',
+      firstSteps: ['start'],
+      iteration: 0,
+      maxIterations: 10,
+    });
+    appendCheckpoint(p, {
+      progressNote: 'bumped to $1.0 and $&',
+      nextAction: 'push tag $v2',
+      at: '2026-04-21T12:01:00Z',
+      iteration: 1,
+      maxIterations: 10,
+    });
+    const txt = fs.readFileSync(p, 'utf-8');
+    expect(txt).toContain('bumped to $1.0 and $&');
+    expect(txt).toContain('push tag $v2');
+  });
+
+  it('fallback appends when <NEXT> marker is missing', () => {
+    const p = planFilePathFromGroupDir(tmpDir, 'lt-fallback');
+    // Write a plan.md manually without <NEXT> marker.
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(
+      p,
+      `# Goal\ng\n\n# Status\nIteration 0 / 10\n\n# Progress\n- [x] first done\n\n# Notes\n`,
+    );
+    appendCheckpoint(p, {
+      progressNote: 'recovered',
+      nextAction: 'continue',
+      at: '2026-04-21T12:01:00Z',
+      iteration: 1,
+      maxIterations: 10,
+    });
+    const txt = fs.readFileSync(p, 'utf-8');
+    expect(txt).toMatch(/- \[x\].*recovered/);
+    expect(txt).toMatch(/- \[ \] <NEXT> continue/);
+    // No double blank line between Progress and Notes section.
+    expect(txt).not.toContain('\n\n\n');
+  });
 });

@@ -45,10 +45,7 @@ ${steps}
   fs.writeFileSync(filePath, body);
 }
 
-export function appendCheckpoint(
-  filePath: string,
-  args: CheckpointArgs,
-): void {
+export function appendCheckpoint(filePath: string, args: CheckpointArgs): void {
   const prev = fs.readFileSync(filePath, 'utf-8');
 
   // Replace the previous NEXT line with a checked entry using progressNote,
@@ -60,13 +57,13 @@ export function appendCheckpoint(
 
   let updated: string;
   if (nextLineRe.test(prev)) {
-    updated = prev.replace(nextLineRe, `${doneLine}\n${newNextLine}`);
+    updated = prev.replace(nextLineRe, () => `${doneLine}\n${newNextLine}`);
   } else {
     // No <NEXT> marker (corrupted or first run); append at end of Progress section.
     updated = prev.replace(
       /(# Progress\n[\s\S]*?)(\n#|$)/,
       (_match, progress, tail) =>
-        `${progress}\n${doneLine}\n${newNextLine}\n${tail}`,
+        `${progress}${doneLine}\n${newNextLine}\n${tail}`,
     );
   }
 
