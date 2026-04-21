@@ -664,6 +664,105 @@ server.tool(
   },
 );
 
+server.tool(
+  'start_long_task',
+  `Begin a multi-hour task that must survive context exhaustion, container exits, and host restarts.
+USE FOR: tasks the user explicitly asks to run for hours / overnight, tasks you estimate will exceed your context, or multi-step background work you want to resume automatically.
+DO NOT USE FOR: quick one-shot work. The scheduler fires approximately every minute and each tick spins up a new container — it is overkill for short tasks.
+Pass a clear goal and an ordered list of first steps. After kickoff, do the first step in the current response, call checkpoint, then return.`,
+  {
+    goal: z.string().describe('The overall objective in one or two sentences.'),
+    first_steps: z
+      .array(z.string())
+      .min(1)
+      .describe('Ordered list of concrete next steps; first one is what you do now.'),
+  },
+  async (args) => {
+    const taskId = `lt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const data = {
+      type: 'start_long_task',
+      taskId,
+      goal: args.goal,
+      firstSteps: args.first_steps,
+      targetJid: chatJid,
+      createdBy: groupFolder,
+      timestamp: new Date().toISOString(),
+    };
+    writeIpcFile(TASKS_DIR, data);
+    return {
+      content: [
+        {
+          type: 'text' as const,
+          text: `Long task ${taskId} started. Do the first step now, then call checkpoint with task_id="${taskId}".`,
+        },
+      ],
+    };
+  },
+);
+
+server.tool(
+  'checkpoint',
+  `Record progress on a long task and hand control back to the scheduler. Call this after completing each discrete step, then end your response — a fresh container will pick up the next tick.
+The host updates plan.md, bumps the heartbeat, and sends a short progress message to the user.`,
+  {
+    task_id: z.string().describe('The long task id from start_long_task.'),
+    progress_note: z
+      .string()
+      .describe('What you just did, one line — written into plan.md.'),
+    next_action: z
+      .string()
+      .describe('The next step to take on the following tick.'),
+  },
+  async (args) => {
+    const data = {
+      type: 'checkpoint_long_task',
+      longTaskId: args.task_id,
+      progressNote: args.progress_note,
+      nextAction: args.next_action,
+      timestamp: new Date().toISOString(),
+    };
+    writeIpcFile(TASKS_DIR, data);
+    return {
+      content: [
+        {
+          type: 'text' as const,
+          text: `Checkpoint recorded for ${args.task_id}. End your response now; the scheduler will resume soon.`,
+        },
+      ],
+    };
+  },
+);
+
+server.tool(
+  'complete_long_task',
+  `Mark a long task finished. The host stops the scheduled resume loop and sends a final message to the user. Use status="failed" if the goal cannot be achieved.`,
+  {
+    task_id: z.string().describe('The long task id from start_long_task.'),
+    result: z
+      .string()
+      .describe('Short summary of what was accomplished (or why it failed).'),
+    status: z.enum(['done', 'failed']).default('done'),
+  },
+  async (args) => {
+    const data = {
+      type: 'complete_long_task',
+      longTaskId: args.task_id,
+      result: args.result,
+      finalStatus: args.status,
+      timestamp: new Date().toISOString(),
+    };
+    writeIpcFile(TASKS_DIR, data);
+    return {
+      content: [
+        {
+          type: 'text' as const,
+          text: `Long task ${args.task_id} marked ${args.status}.`,
+        },
+      ],
+    };
+  },
+);
+
 // Start the stdio transport
 const transport = new StdioServerTransport();
 await server.connect(transport);
