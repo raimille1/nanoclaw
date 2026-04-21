@@ -3,9 +3,28 @@ import path from 'path';
 
 import { CronExpressionParser } from 'cron-parser';
 
-import { DATA_DIR, IPC_POLL_INTERVAL, TIMEZONE } from './config.js';
+import {
+  DATA_DIR,
+  IPC_POLL_INTERVAL,
+  LONG_TASK_INTERVAL_MS,
+  MAX_LONG_TASK_ITERATIONS,
+  TIMEZONE,
+} from './config.js';
 import { AvailableGroup } from './container-runner.js';
 import { createTask, deleteTask, getTaskById, updateTask } from './db.js';
+import {
+  insertLongTask,
+  setScheduledTaskId,
+  getLongTaskById,
+  updateHeartbeat,
+  incrementIteration,
+  setLongTaskStatus,
+} from './long-tasks-db.js';
+import {
+  planFilePathFromGroupDir,
+  writeInitialPlan,
+  appendCheckpoint,
+} from './plan-file.js';
 import { isValidGroupFolder, resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
 import { RegisteredGroup } from './types.js';
@@ -312,6 +331,14 @@ export async function processTaskIpc(
     trigger?: string;
     requiresTrigger?: boolean;
     containerConfig?: RegisteredGroup['containerConfig'];
+    // For start_long_task and related
+    goal?: string;
+    firstSteps?: string[];
+    longTaskId?: string;
+    progressNote?: string;
+    nextAction?: string;
+    result?: string;
+    finalStatus?: 'done' | 'failed';
   },
   sourceGroup: string, // Verified identity from IPC directory
   isMain: boolean, // Verified from directory path
@@ -617,6 +644,82 @@ export async function processTaskIpc(
         );
       }
       break;
+
+    case 'start_long_task': {
+      if (
+        !data.goal ||
+        !Array.isArray(data.firstSteps) ||
+        data.firstSteps.length === 0 ||
+        !data.targetJid ||
+        !data.taskId
+      ) {
+        logger.warn({ data }, 'Invalid start_long_task payload');
+        break;
+      }
+      const targetJid = data.targetJid;
+      const targetGroupEntry = registeredGroups[targetJid];
+      if (!targetGroupEntry) {
+        logger.warn({ targetJid }, 'Cannot start long task: group not registered');
+        break;
+      }
+      const targetFolder = targetGroupEntry.folder;
+      if (!isMain && targetFolder !== sourceGroup) {
+        logger.warn(
+          { sourceGroup, targetFolder },
+          'Unauthorized start_long_task attempt blocked',
+        );
+        break;
+      }
+
+      const now = new Date().toISOString();
+      const longId = data.taskId;
+
+      insertLongTask({
+        id: longId,
+        group_folder: targetFolder,
+        chat_jid: targetJid,
+        goal: data.goal,
+        created_at: now,
+        last_heartbeat: now,
+      });
+
+      // Write initial plan.md
+      const groupDir = resolveGroupFolderPath(targetFolder);
+      const planPath = planFilePathFromGroupDir(groupDir, longId);
+      writeInitialPlan(planPath, {
+        goal: data.goal,
+        firstSteps: data.firstSteps,
+        iteration: 0,
+        maxIterations: MAX_LONG_TASK_ITERATIONS,
+      });
+
+      // Schedule the resume-loop task
+      const scheduledId = `task-long-${longId}`;
+      const nextRun = new Date(
+        Date.now() + LONG_TASK_INTERVAL_MS,
+      ).toISOString();
+      const promptTemplate = `Resume long task ${longId}. Read tasks/${longId}/plan.md. Continue from the line tagged <NEXT>. When you finish that step, call the checkpoint MCP tool with task_id="${longId}". When the whole goal is achieved, call complete_long_task. If impossible, call complete_long_task with status="failed".`;
+      createTask({
+        id: scheduledId,
+        group_folder: targetFolder,
+        chat_jid: targetJid,
+        prompt: promptTemplate,
+        script: null,
+        schedule_type: 'interval',
+        schedule_value: String(LONG_TASK_INTERVAL_MS),
+        context_mode: 'group',
+        next_run: nextRun,
+        status: 'active',
+        created_at: now,
+      });
+      setScheduledTaskId(longId, scheduledId);
+      deps.onTasksChanged();
+      logger.info(
+        { longTaskId: longId, scheduledId, targetFolder },
+        'Long task started',
+      );
+      break;
+    }
 
     default:
       logger.warn({ type: data.type }, 'Unknown IPC task type');

@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fsSync from 'fs';
+import pathLib from 'path';
 
 import {
   _initTestDatabase,
@@ -10,6 +12,7 @@ import {
 } from './db.js';
 import { processTaskIpc, IpcDeps } from './ipc.js';
 import { RegisteredGroup } from './types.js';
+import { GROUPS_DIR as _GROUPS_DIR_FOR_CLEANUP } from './config.js';
 
 // Set up registered groups used across tests
 const MAIN_GROUP: RegisteredGroup = {
@@ -68,6 +71,15 @@ beforeEach(() => {
     onTasksChanged: () => {},
     gmailReauth: async () => {},
   };
+});
+
+afterEach(() => {
+  for (const id of ['lt-A', 'lt-B']) {
+    const dir = pathLib.join(_GROUPS_DIR_FOR_CLEANUP, 'whatsapp_main', 'tasks', id);
+    if (fsSync.existsSync(dir)) fsSync.rmSync(dir, { recursive: true, force: true });
+    const dir2 = pathLib.join(_GROUPS_DIR_FOR_CLEANUP, 'other-group', 'tasks', id);
+    if (fsSync.existsSync(dir2)) fsSync.rmSync(dir2, { recursive: true, force: true });
+  }
 });
 
 // --- schedule_task authorization ---
@@ -679,5 +691,64 @@ describe('register_group success', () => {
     );
 
     expect(getRegisteredGroup('partial@g.us')).toBeUndefined();
+  });
+});
+
+// --- start_long_task ---
+
+import { getLongTaskById } from './long-tasks-db.js';
+import { getAllTasks as _getAllScheduled } from './db.js';
+import fs from 'fs';
+import path from 'path';
+import { GROUPS_DIR } from './config.js';
+
+describe('start_long_task', () => {
+  it('main group creates a long task and schedules its interval', async () => {
+    await processTaskIpc(
+      {
+        type: 'start_long_task',
+        taskId: 'lt-A',
+        goal: 'migrate repo',
+        firstSteps: ['scaffold', 'move auth'],
+        targetJid: 'main@g.us',
+      },
+      'whatsapp_main',
+      true,
+      deps,
+    );
+
+    const t = getLongTaskById('lt-A');
+    expect(t).toBeDefined();
+    expect(t!.group_folder).toBe('whatsapp_main');
+    expect(t!.status).toBe('active');
+    expect(t!.scheduled_task_id).toBeTruthy();
+
+    const scheduled = _getAllScheduled();
+    expect(scheduled.find((s) => s.id === t!.scheduled_task_id)).toBeDefined();
+
+    const planPath = path.join(
+      GROUPS_DIR,
+      'whatsapp_main',
+      'tasks',
+      'lt-A',
+      'plan.md',
+    );
+    expect(fs.existsSync(planPath)).toBe(true);
+  });
+
+  it('non-main group cannot start a long task for another group', async () => {
+    await processTaskIpc(
+      {
+        type: 'start_long_task',
+        taskId: 'lt-B',
+        goal: 'bad',
+        firstSteps: ['x'],
+        targetJid: 'third@g.us',
+      },
+      'other-group',
+      false,
+      deps,
+    );
+    expect(getLongTaskById('lt-B')).toBeUndefined();
   });
 });
