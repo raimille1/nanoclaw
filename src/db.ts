@@ -221,8 +221,8 @@ export function _closeDatabase(): void {
 }
 
 /** @internal - for tests only. */
-export function _rawQuery(sql: string): unknown[] {
-  return db.prepare(sql).all();
+export function _rawQuery(sql: string, params: unknown[] = []): unknown[] {
+  return db.prepare(sql).all(...params);
 }
 
 /**

@@ -81,11 +81,30 @@ describe('long_tasks migration', () => {
 
       initDatabase();
 
-      // Table should exist and accept a valid insert
       const rows = _rawQuery(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='long_tasks'",
       );
       expect(rows.length).toBe(1);
+
+      const cols = _rawQuery('PRAGMA table_info(long_tasks)') as Array<{
+        name: string;
+      }>;
+      const colNames = cols.map((c) => c.name);
+      for (const expected of [
+        'id',
+        'group_folder',
+        'chat_jid',
+        'goal',
+        'status',
+        'scheduled_task_id',
+        'iteration_count',
+        'created_at',
+        'last_heartbeat',
+        'completed_at',
+        'watchdog_pinged_at',
+      ]) {
+        expect(colNames).toContain(expected);
+      }
 
       _closeDatabase();
     } finally {
