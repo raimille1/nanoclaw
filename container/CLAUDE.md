@@ -46,6 +46,9 @@ Standalone MCP server that the Claude agent inside the container uses as a tool 
 | `update_task` | `update_task` | Modify task prompt/schedule |
 | `register_group` | `register_group` | Register new chat (main only) |
 | `watch_video` | (returns inline) | Download a video URL via yt-dlp, extract transcript + 8 frames, return paths for the agent to Read. Caps at 50 MB / 10 min. Caches per URL hash at `/workspace/videos/cache/{id}/`. |
+| `start_long_task` | `start_long_task` | Begin multi-hour work that auto-resumes across context exhaustion. |
+| `checkpoint` | `checkpoint_long_task` | Record progress and hand control back to scheduler. |
+| `complete_long_task` | `complete_long_task` | Mark long task done/failed; stops the resume loop. |
 
 All tools write JSON to `/workspace/ipc/messages/` or `/workspace/ipc/tasks/`. Host polls these directories.
 

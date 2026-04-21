@@ -28,6 +28,11 @@ Self-registering plugins. Each channel module calls `registerChannel()` on impor
 
 ### Database
 - **db.ts** — SQLite via better-sqlite3. Tables: `messages`, `sessions`, `registered_groups`, `scheduled_tasks`, `task_run_log`, `chats`, `token_usage`. Key functions: `storeMessage()`, `getNewMessages()`, `createTask()`, `getAllTasks()`, `trackTokenUsage()`. Schema migrations run on init.
+- **long-tasks-db.ts** — CRUD for `long_tasks` table (insert, heartbeat, iteration, status, active list).
+
+### Long Tasks
+- **plan-file.ts** — Read/write `{group}/tasks/{id}/plan.md` (initial write, checkpoint append with <NEXT> marker).
+- **long-task-watchdog.ts** — `runWatchdogTick()`: iteration cap, duration cap, stale heartbeat → user ping. Called from scheduler loop.
 
 ### IPC
 - **ipc.ts** — `startIpcWatcher()` polls `data/ipc/{group}/messages/` and `tasks/` every 1s. Processes JSON files written by containers. `IpcDeps` interface requires: `sendMessage`, `sendImage`, `sendAudio`, `sendDocument`, `registeredGroups`, `registerGroup`, `syncGroups`, etc. Authorization enforced per message.
