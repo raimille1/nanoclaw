@@ -311,7 +311,13 @@ export class TelegramChannel implements Channel {
       const isGroup =
         ctx.chat.type === 'group' || ctx.chat.type === 'supergroup';
 
-      this.opts.onChatMetadata(chatJid, timestamp, undefined, 'telegram', isGroup);
+      this.opts.onChatMetadata(
+        chatJid,
+        timestamp,
+        undefined,
+        'telegram',
+        isGroup,
+      );
 
       const baseMessage = {
         id: ctx.message.message_id.toString(),
@@ -339,7 +345,12 @@ export class TelegramChannel implements Channel {
           const buffer = await downloadHttps(url);
           const groupDir = resolveGroupFolderPath(group.folder);
           const { processVideo } = await import('../video.js');
-          const processed = await processVideo(buffer, groupDir, captionText, ext);
+          const processed = await processVideo(
+            buffer,
+            groupDir,
+            captionText,
+            ext,
+          );
           if (processed) {
             content = processed.content;
             logger.info(
@@ -363,7 +374,7 @@ export class TelegramChannel implements Channel {
         ctx,
         ctx.message.video.file_id,
         ctx.message.video.file_size,
-        (ctx.message.video.mime_type?.split('/')[1]) || 'mp4',
+        ctx.message.video.mime_type?.split('/')[1] || 'mp4',
         'Video',
       ),
     );
@@ -381,7 +392,7 @@ export class TelegramChannel implements Channel {
         ctx,
         ctx.message.animation.file_id,
         ctx.message.animation.file_size,
-        (ctx.message.animation.mime_type?.split('/')[1]) || 'mp4',
+        ctx.message.animation.mime_type?.split('/')[1] || 'mp4',
         'Animation',
       ),
     );

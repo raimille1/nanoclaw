@@ -15,15 +15,10 @@ import { createTask, deleteTask, getTaskById, updateTask } from './db.js';
 import {
   insertLongTask,
   setScheduledTaskId,
-  getLongTaskById,
-  updateHeartbeat,
-  incrementIteration,
-  setLongTaskStatus,
 } from './long-tasks-db.js';
 import {
   planFilePathFromGroupDir,
   writeInitialPlan,
-  appendCheckpoint,
 } from './plan-file.js';
 import { isValidGroupFolder, resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
@@ -659,7 +654,10 @@ export async function processTaskIpc(
       const targetJid = data.targetJid;
       const targetGroupEntry = registeredGroups[targetJid];
       if (!targetGroupEntry) {
-        logger.warn({ targetJid }, 'Cannot start long task: group not registered');
+        logger.warn(
+          { targetJid },
+          'Cannot start long task: group not registered',
+        );
         break;
       }
       const targetFolder = targetGroupEntry.folder;

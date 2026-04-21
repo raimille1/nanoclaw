@@ -75,10 +75,22 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const id of ['lt-A', 'lt-B']) {
-    const dir = pathLib.join(_GROUPS_DIR_FOR_CLEANUP, 'whatsapp_main', 'tasks', id);
-    if (fsSync.existsSync(dir)) fsSync.rmSync(dir, { recursive: true, force: true });
-    const dir2 = pathLib.join(_GROUPS_DIR_FOR_CLEANUP, 'other-group', 'tasks', id);
-    if (fsSync.existsSync(dir2)) fsSync.rmSync(dir2, { recursive: true, force: true });
+    const dir = pathLib.join(
+      _GROUPS_DIR_FOR_CLEANUP,
+      'whatsapp_main',
+      'tasks',
+      id,
+    );
+    if (fsSync.existsSync(dir))
+      fsSync.rmSync(dir, { recursive: true, force: true });
+    const dir2 = pathLib.join(
+      _GROUPS_DIR_FOR_CLEANUP,
+      'other-group',
+      'tasks',
+      id,
+    );
+    if (fsSync.existsSync(dir2))
+      fsSync.rmSync(dir2, { recursive: true, force: true });
   }
 });
 

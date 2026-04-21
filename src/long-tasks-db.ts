@@ -27,9 +27,9 @@ export function insertLongTask(args: InsertLongTaskArgs): void {
 }
 
 export function getLongTaskById(id: string): LongTask | undefined {
-  return _getDb()
-    .prepare(`SELECT * FROM long_tasks WHERE id = ?`)
-    .get(id) as LongTask | undefined;
+  return _getDb().prepare(`SELECT * FROM long_tasks WHERE id = ?`).get(id) as
+    | LongTask
+    | undefined;
 }
 
 export function updateHeartbeat(id: string, when: string): void {
@@ -58,9 +58,7 @@ export function setLongTaskStatus(
   completedAt: string | null,
 ): void {
   _getDb()
-    .prepare(
-      `UPDATE long_tasks SET status = ?, completed_at = ? WHERE id = ?`,
-    )
+    .prepare(`UPDATE long_tasks SET status = ?, completed_at = ? WHERE id = ?`)
     .run(status, completedAt, id);
 }
 
