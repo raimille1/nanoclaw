@@ -15,10 +15,14 @@ import { createTask, deleteTask, getTaskById, updateTask } from './db.js';
 import {
   insertLongTask,
   setScheduledTaskId,
+  getLongTaskById,
+  updateHeartbeat,
+  incrementIteration,
 } from './long-tasks-db.js';
 import {
   planFilePathFromGroupDir,
   writeInitialPlan,
+  appendCheckpoint,
 } from './plan-file.js';
 import { isValidGroupFolder, resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
@@ -716,6 +720,55 @@ export async function processTaskIpc(
         { longTaskId: longId, scheduledId, targetFolder },
         'Long task started',
       );
+      break;
+    }
+
+    case 'checkpoint_long_task': {
+      if (!data.longTaskId || !data.progressNote || !data.nextAction) {
+        logger.warn({ data }, 'Invalid checkpoint_long_task payload');
+        break;
+      }
+      const lt = getLongTaskById(data.longTaskId);
+      if (!lt) {
+        logger.warn({ id: data.longTaskId }, 'Long task not found');
+        break;
+      }
+      if (!isMain && lt.group_folder !== sourceGroup) {
+        logger.warn(
+          { sourceGroup, longTaskId: data.longTaskId },
+          'Unauthorized checkpoint_long_task attempt blocked',
+        );
+        break;
+      }
+
+      const now = new Date().toISOString();
+      incrementIteration(data.longTaskId);
+      updateHeartbeat(data.longTaskId, now);
+
+      try {
+        const groupDir = resolveGroupFolderPath(lt.group_folder);
+        const planPath = planFilePathFromGroupDir(groupDir, data.longTaskId);
+        appendCheckpoint(planPath, {
+          progressNote: data.progressNote,
+          nextAction: data.nextAction,
+          at: now,
+          iteration: lt.iteration_count + 1,
+          maxIterations: MAX_LONG_TASK_ITERATIONS,
+        });
+      } catch (err) {
+        logger.error(
+          { err, longTaskId: data.longTaskId },
+          'Failed to append checkpoint to plan.md',
+        );
+      }
+
+      // User-facing status ping.
+      const statusMsg = `✓ ${data.progressNote}\n→ Next: ${data.nextAction}\n(iter ${lt.iteration_count + 1}/${MAX_LONG_TASK_ITERATIONS})`;
+      try {
+        await deps.sendMessage(lt.chat_jid, statusMsg);
+      } catch (err) {
+        logger.error({ err }, 'Failed to send checkpoint status');
+      }
       break;
     }
 

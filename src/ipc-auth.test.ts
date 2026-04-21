@@ -74,7 +74,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const id of ['lt-A', 'lt-B']) {
+  for (const id of ['lt-A', 'lt-B', 'lt-C', 'lt-D']) {
     const dir = pathLib.join(
       _GROUPS_DIR_FOR_CLEANUP,
       'whatsapp_main',
@@ -762,5 +762,79 @@ describe('start_long_task', () => {
       deps,
     );
     expect(getLongTaskById('lt-B')).toBeUndefined();
+  });
+});
+
+describe('checkpoint_long_task', () => {
+  it('appends checkpoint, bumps heartbeat, increments iteration, and sends status', async () => {
+    const sent: Array<{ jid: string; text: string }> = [];
+    deps.sendMessage = async (jid, text) => {
+      sent.push({ jid, text });
+    };
+
+    await processTaskIpc(
+      {
+        type: 'start_long_task',
+        taskId: 'lt-C',
+        goal: 'g',
+        firstSteps: ['first'],
+        targetJid: 'main@g.us',
+      },
+      'whatsapp_main',
+      true,
+      deps,
+    );
+
+    const before = getLongTaskById('lt-C')!;
+
+    await processTaskIpc(
+      {
+        type: 'checkpoint_long_task',
+        longTaskId: 'lt-C',
+        progressNote: 'did first',
+        nextAction: 'second',
+      },
+      'whatsapp_main',
+      true,
+      deps,
+    );
+
+    const after = getLongTaskById('lt-C')!;
+    expect(after.iteration_count).toBe(before.iteration_count + 1);
+    expect(after.last_heartbeat > before.last_heartbeat).toBe(true);
+    expect(sent.length).toBe(1);
+    expect(sent[0].jid).toBe('main@g.us');
+    expect(sent[0].text).toContain('second');
+  });
+
+  it("non-main group cannot checkpoint another group's long task", async () => {
+    await processTaskIpc(
+      {
+        type: 'start_long_task',
+        taskId: 'lt-D',
+        goal: 'g',
+        firstSteps: ['first'],
+        targetJid: 'other@g.us',
+      },
+      'other-group',
+      false,
+      deps,
+    );
+    const before = getLongTaskById('lt-D')!;
+
+    await processTaskIpc(
+      {
+        type: 'checkpoint_long_task',
+        longTaskId: 'lt-D',
+        progressNote: 'p',
+        nextAction: 'n',
+      },
+      'third-group',
+      false,
+      deps,
+    );
+
+    const after = getLongTaskById('lt-D')!;
+    expect(after.iteration_count).toBe(before.iteration_count);
   });
 });
