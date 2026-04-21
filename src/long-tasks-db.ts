@@ -73,3 +73,10 @@ export function setWatchdogPinged(id: string, when: string): void {
     .prepare(`UPDATE long_tasks SET watchdog_pinged_at = ? WHERE id = ?`)
     .run(when, id);
 }
+
+/** @internal - for tests only. */
+export function _setIterationForTest(id: string, value: number): void {
+  _getDb()
+    .prepare(`UPDATE long_tasks SET iteration_count = ? WHERE id = ?`)
+    .run(value, id);
+}
