@@ -225,6 +225,11 @@ export function _rawQuery(sql: string, params: unknown[] = []): unknown[] {
   return db.prepare(sql).all(...params);
 }
 
+/** @internal - for test/module access. Prefer helper functions in this file. */
+export function _getDb(): Database.Database {
+  return db;
+}
+
 /**
  * Store chat metadata only (no message content).
  * Used for all chats to enable group discovery without storing sensitive content.
