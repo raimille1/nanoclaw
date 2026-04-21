@@ -18,6 +18,7 @@ import {
   getLongTaskById,
   updateHeartbeat,
   incrementIteration,
+  setLongTaskStatus,
 } from './long-tasks-db.js';
 import {
   planFilePathFromGroupDir,
@@ -769,6 +770,49 @@ export async function processTaskIpc(
       } catch (err) {
         logger.error({ err }, 'Failed to send checkpoint status');
       }
+      break;
+    }
+
+    case 'complete_long_task': {
+      if (!data.longTaskId) {
+        logger.warn({ data }, 'Invalid complete_long_task payload');
+        break;
+      }
+      const lt = getLongTaskById(data.longTaskId);
+      if (!lt) {
+        logger.warn({ id: data.longTaskId }, 'Long task not found');
+        break;
+      }
+      if (!isMain && lt.group_folder !== sourceGroup) {
+        logger.warn(
+          { sourceGroup, longTaskId: data.longTaskId },
+          'Unauthorized complete_long_task attempt blocked',
+        );
+        break;
+      }
+
+      const finalStatus: 'done' | 'failed' =
+        data.finalStatus === 'failed' ? 'failed' : 'done';
+      const now = new Date().toISOString();
+      setLongTaskStatus(data.longTaskId, finalStatus, now);
+
+      if (lt.scheduled_task_id) {
+        deleteTask(lt.scheduled_task_id);
+        deps.onTasksChanged();
+      }
+
+      const prefix = finalStatus === 'done' ? '✅ Task complete.' : '❌ Task failed.';
+      const text = data.result ? `${prefix}\n${data.result}` : prefix;
+      try {
+        await deps.sendMessage(lt.chat_jid, text);
+      } catch (err) {
+        logger.error({ err }, 'Failed to send completion message');
+      }
+
+      logger.info(
+        { longTaskId: data.longTaskId, finalStatus },
+        'Long task completed',
+      );
       break;
     }
 

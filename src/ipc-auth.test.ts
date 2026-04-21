@@ -74,7 +74,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const id of ['lt-A', 'lt-B', 'lt-C', 'lt-D']) {
+  for (const id of ['lt-A', 'lt-B', 'lt-C', 'lt-D', 'lt-E']) {
     const dir = pathLib.join(
       _GROUPS_DIR_FOR_CLEANUP,
       'whatsapp_main',
@@ -836,5 +836,51 @@ describe('checkpoint_long_task', () => {
 
     const after = getLongTaskById('lt-D')!;
     expect(after.iteration_count).toBe(before.iteration_count);
+  });
+});
+
+describe('complete_long_task', () => {
+  it('marks done, deletes scheduled task, and sends final message', async () => {
+    const sent: Array<{ jid: string; text: string }> = [];
+    deps.sendMessage = async (jid, text) => {
+      sent.push({ jid, text });
+    };
+
+    await processTaskIpc(
+      {
+        type: 'start_long_task',
+        taskId: 'lt-E',
+        goal: 'g',
+        firstSteps: ['first'],
+        targetJid: 'main@g.us',
+      },
+      'whatsapp_main',
+      true,
+      deps,
+    );
+
+    const lt = getLongTaskById('lt-E')!;
+    const scheduledId = lt.scheduled_task_id!;
+
+    await processTaskIpc(
+      {
+        type: 'complete_long_task',
+        longTaskId: 'lt-E',
+        result: 'all done',
+        finalStatus: 'done',
+      },
+      'whatsapp_main',
+      true,
+      deps,
+    );
+
+    const after = getLongTaskById('lt-E')!;
+    expect(after.status).toBe('done');
+    expect(after.completed_at).toBeTruthy();
+
+    const { getTaskById } = await import('./db.js');
+    expect(getTaskById(scheduledId)).toBeUndefined();
+
+    expect(sent.some((m) => m.text.includes('all done'))).toBe(true);
   });
 });
