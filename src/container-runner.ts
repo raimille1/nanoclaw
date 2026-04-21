@@ -266,13 +266,22 @@ function buildVolumeMounts(
     'agent-runner-src',
   );
   if (fs.existsSync(agentRunnerSrc)) {
-    const srcIndex = path.join(agentRunnerSrc, 'index.ts');
-    const cachedIndex = path.join(groupAgentRunnerDir, 'index.ts');
+    const newestSrcMtime = Math.max(
+      ...fs
+        .readdirSync(agentRunnerSrc)
+        .map((f) => fs.statSync(path.join(agentRunnerSrc, f)).mtimeMs),
+    );
+    const oldestCachedMtime = fs.existsSync(groupAgentRunnerDir)
+      ? Math.min(
+          ...fs
+            .readdirSync(groupAgentRunnerDir)
+            .map((f) => fs.statSync(path.join(groupAgentRunnerDir, f)).mtimeMs),
+          Infinity,
+        )
+      : 0;
     const needsCopy =
       !fs.existsSync(groupAgentRunnerDir) ||
-      !fs.existsSync(cachedIndex) ||
-      (fs.existsSync(srcIndex) &&
-        fs.statSync(srcIndex).mtimeMs > fs.statSync(cachedIndex).mtimeMs);
+      newestSrcMtime > oldestCachedMtime;
     if (needsCopy) {
       fs.cpSync(agentRunnerSrc, groupAgentRunnerDir, { recursive: true });
     }
