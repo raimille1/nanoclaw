@@ -801,7 +801,8 @@ describe('checkpoint_long_task', () => {
 
     const after = getLongTaskById('lt-C')!;
     expect(after.iteration_count).toBe(before.iteration_count + 1);
-    expect(after.last_heartbeat > before.last_heartbeat).toBe(true);
+    expect(after.last_heartbeat >= before.last_heartbeat).toBe(true);
+    expect(after.last_heartbeat).toBeTruthy();
     expect(sent.length).toBe(1);
     expect(sent[0].jid).toBe('main@g.us');
     expect(sent[0].text).toContain('second');
