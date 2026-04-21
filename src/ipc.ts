@@ -24,6 +24,7 @@ import {
   planFilePathFromGroupDir,
   writeInitialPlan,
   appendCheckpoint,
+  readPlanFile,
 } from './plan-file.js';
 import { isValidGroupFolder, resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
@@ -734,6 +735,13 @@ export async function processTaskIpc(
         logger.warn({ id: data.longTaskId }, 'Long task not found');
         break;
       }
+      if (lt.status !== 'active') {
+        logger.warn(
+          { id: data.longTaskId, status: lt.status },
+          'Checkpoint on non-active long task ignored',
+        );
+        break;
+      }
       if (!isMain && lt.group_folder !== sourceGroup) {
         logger.warn(
           { sourceGroup, longTaskId: data.longTaskId },
@@ -742,13 +750,37 @@ export async function processTaskIpc(
         break;
       }
 
+      const groupDir = resolveGroupFolderPath(lt.group_folder);
+      const planPath = planFilePathFromGroupDir(groupDir, data.longTaskId);
+
+      // Plan file missing = external corruption → abandon per spec.
+      if (readPlanFile(planPath) === null) {
+        const abandonAt = new Date().toISOString();
+        setLongTaskStatus(data.longTaskId, 'abandoned', abandonAt);
+        if (lt.scheduled_task_id) {
+          deleteTask(lt.scheduled_task_id);
+          deps.onTasksChanged();
+        }
+        logger.warn(
+          { longTaskId: data.longTaskId, planPath },
+          'plan.md missing — long task abandoned',
+        );
+        try {
+          await deps.sendMessage(
+            lt.chat_jid,
+            `⚠️ Long task ${data.longTaskId} was abandoned: its plan.md is missing or unreadable.`,
+          );
+        } catch (err) {
+          logger.error({ err }, 'Failed to send abandonment notice');
+        }
+        break;
+      }
+
       const now = new Date().toISOString();
       incrementIteration(data.longTaskId);
       updateHeartbeat(data.longTaskId, now);
 
       try {
-        const groupDir = resolveGroupFolderPath(lt.group_folder);
-        const planPath = planFilePathFromGroupDir(groupDir, data.longTaskId);
         appendCheckpoint(planPath, {
           progressNote: data.progressNote,
           nextAction: data.nextAction,
@@ -783,6 +815,13 @@ export async function processTaskIpc(
         logger.warn({ id: data.longTaskId }, 'Long task not found');
         break;
       }
+      if (lt.status !== 'active') {
+        logger.warn(
+          { id: data.longTaskId, status: lt.status },
+          'Complete on non-active long task ignored',
+        );
+        break;
+      }
       if (!isMain && lt.group_folder !== sourceGroup) {
         logger.warn(
           { sourceGroup, longTaskId: data.longTaskId },
@@ -801,7 +840,8 @@ export async function processTaskIpc(
         deps.onTasksChanged();
       }
 
-      const prefix = finalStatus === 'done' ? '✅ Task complete.' : '❌ Task failed.';
+      const prefix =
+        finalStatus === 'done' ? '✅ Task complete.' : '❌ Task failed.';
       const text = data.result ? `${prefix}\n${data.result}` : prefix;
       try {
         await deps.sendMessage(lt.chat_jid, text);

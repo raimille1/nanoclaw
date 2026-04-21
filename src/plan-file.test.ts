@@ -30,8 +30,8 @@ describe('plan file I/O', () => {
     const txt = fs.readFileSync(p, 'utf-8');
     expect(txt).toContain('# Goal');
     expect(txt).toContain('migrate repo');
-    expect(txt).toContain('- [ ]');
     expect(txt).toContain('<NEXT> scaffold');
+    expect(txt).not.toContain('move auth'); // secondary first_steps are not written up-front
     expect(txt).toContain('# Progress');
   });
 

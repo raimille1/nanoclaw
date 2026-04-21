@@ -28,9 +28,8 @@ export function writeInitialPlan(
   args: InitialPlanArgs,
 ): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const steps = args.firstSteps
-    .map((s, i) => (i === 0 ? `- [ ] <NEXT> ${s}` : `- [ ] ${s}`))
-    .join('\n');
+  const firstStep = args.firstSteps[0];
+  const steps = `- [ ] <NEXT> ${firstStep}`;
   const body = `# Goal
 ${args.goal}
 
