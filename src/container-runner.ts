@@ -492,7 +492,10 @@ export async function runContainerAgent(
     } catch (err) {
       const errno = (err as NodeJS.ErrnoException).code;
       if (errno !== 'ENOENT') {
-        logger.warn({ envFilePath, err }, 'Failed to remove container env file');
+        logger.warn(
+          { envFilePath, err },
+          'Failed to remove container env file',
+        );
       }
     }
   };

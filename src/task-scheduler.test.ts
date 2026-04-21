@@ -3,9 +3,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _initTestDatabase, createTask, getTaskById } from './db.js';
 import {
   _resetSchedulerLoopForTests,
+  _runSchedulerLoopOnceForTests,
   computeNextRun,
   startSchedulerLoop,
 } from './task-scheduler.js';
+import type { SchedulerDependencies } from './task-scheduler.js';
+
+function makeSchedulerDeps(): SchedulerDependencies {
+  return {
+    registeredGroups: () => ({}),
+    getSessions: () => ({}),
+    queue: { enqueueTask: vi.fn() } as any,
+    onProcess: () => {},
+    sendMessage: async () => {},
+  };
+}
 
 describe('task scheduler', () => {
   beforeEach(() => {
@@ -125,5 +137,20 @@ describe('task scheduler', () => {
     const offset =
       (new Date(nextRun!).getTime() - new Date(scheduledTime).getTime()) % ms;
     expect(offset).toBe(0);
+  });
+});
+
+describe('scheduler calls long-task watchdog', () => {
+  beforeEach(() => {
+    _initTestDatabase();
+  });
+
+  it('invokes watchdog on each tick', async () => {
+    const mod = await import('./long-task-watchdog.js');
+    const spy = vi.spyOn(mod, 'runWatchdogTick').mockResolvedValue(undefined);
+
+    await _runSchedulerLoopOnceForTests(makeSchedulerDeps());
+    expect(spy).toHaveBeenCalled();
+    spy.mockRestore();
   });
 });

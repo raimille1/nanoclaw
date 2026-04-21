@@ -105,9 +105,18 @@ External MCP servers in the container: `gmail` (email), `fli` (Google Flights se
 Container writes JSON files to `/workspace/ipc/messages/` or `/workspace/ipc/tasks/`. Host polls every 1s.
 
 **Message types** (in `messages/`): `message`, `image`, `audio`, `document`
-**Task types** (in `tasks/`): `schedule_task`, `pause_task`, `resume_task`, `cancel_task`, `update_task`, `refresh_groups`, `register_group`
+**Task types** (in `tasks/`): `schedule_task`, `pause_task`, `resume_task`, `cancel_task`, `update_task`, `refresh_groups`, `register_group`, `start_long_task`, `checkpoint_long_task`, `complete_long_task`
 
 Authorization: Main group can send to any JID. Other groups can only send to their own JID.
+
+### Long-running tasks
+
+Multi-hour work survives container exits via a plan.md file + interval-scheduled resume. See [docs/superpowers/specs/2026-04-21-long-running-tasks-design.md](docs/superpowers/specs/2026-04-21-long-running-tasks-design.md).
+
+- Agent calls `start_long_task(goal, first_steps)` → host creates row in `long_tasks`, writes `{group}/tasks/{id}/plan.md`, schedules a 60s interval task.
+- Each tick, agent reads plan.md, does one step, calls `checkpoint(task_id, progress_note, next_action)`. Host updates plan and pings user.
+- `complete_long_task(task_id, result, status)` stops the loop.
+- Watchdog enforces iteration cap (200), duration cap (24h), and pings user after 30 min of silent heartbeat.
 
 ## Secrets / Credentials / Proxy (OneCLI)
 

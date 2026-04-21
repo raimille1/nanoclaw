@@ -253,7 +253,8 @@ describe('container-runner timeout behavior', () => {
       if (prevReplicate !== undefined)
         process.env.REPLICATE_API_TOKEN = prevReplicate;
       if (prevAwsAk !== undefined) process.env.AWS_ACCESS_KEY_ID = prevAwsAk;
-      if (prevAwsSk !== undefined) process.env.AWS_SECRET_ACCESS_KEY = prevAwsSk;
+      if (prevAwsSk !== undefined)
+        process.env.AWS_SECRET_ACCESS_KEY = prevAwsSk;
     }
   });
 
@@ -297,7 +298,8 @@ describe('container-runner timeout behavior', () => {
       if (prevReplicate !== undefined)
         process.env.REPLICATE_API_TOKEN = prevReplicate;
       if (prevAwsAk !== undefined) process.env.AWS_ACCESS_KEY_ID = prevAwsAk;
-      if (prevAwsSk !== undefined) process.env.AWS_SECRET_ACCESS_KEY = prevAwsSk;
+      if (prevAwsSk !== undefined)
+        process.env.AWS_SECRET_ACCESS_KEY = prevAwsSk;
     }
   });
 

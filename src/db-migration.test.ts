@@ -65,3 +65,50 @@ describe('database migrations', () => {
     }
   });
 });
+
+describe('long_tasks migration', () => {
+  it('creates long_tasks table with expected columns', async () => {
+    const repoRoot = process.cwd();
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-db-test-'));
+
+    try {
+      process.chdir(tempDir);
+      fs.mkdirSync(path.join(tempDir, 'store'), { recursive: true });
+
+      vi.resetModules();
+      const { initDatabase, _rawQuery, _closeDatabase } =
+        await import('./db.js');
+
+      initDatabase();
+
+      const rows = _rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='long_tasks'",
+      );
+      expect(rows.length).toBe(1);
+
+      const cols = _rawQuery('PRAGMA table_info(long_tasks)') as Array<{
+        name: string;
+      }>;
+      const colNames = cols.map((c) => c.name);
+      for (const expected of [
+        'id',
+        'group_folder',
+        'chat_jid',
+        'goal',
+        'status',
+        'scheduled_task_id',
+        'iteration_count',
+        'created_at',
+        'last_heartbeat',
+        'completed_at',
+        'watchdog_pinged_at',
+      ]) {
+        expect(colNames).toContain(expected);
+      }
+
+      _closeDatabase();
+    } finally {
+      process.chdir(repoRoot);
+    }
+  });
+});

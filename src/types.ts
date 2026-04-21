@@ -75,6 +75,20 @@ export interface ScheduledTask {
   created_at: string;
 }
 
+export interface LongTask {
+  id: string;
+  group_folder: string;
+  chat_jid: string;
+  goal: string;
+  status: 'active' | 'done' | 'failed' | 'abandoned';
+  scheduled_task_id: string | null;
+  iteration_count: number;
+  created_at: string;
+  last_heartbeat: string;
+  completed_at: string | null;
+  watchdog_pinged_at: string | null;
+}
+
 export interface TaskRunLog {
   task_id: string;
   run_at: string;

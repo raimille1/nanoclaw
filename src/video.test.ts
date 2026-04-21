@@ -12,7 +12,8 @@ vi.mock('child_process', async (importOriginal) => {
 
 describe('extractVideoLinks', () => {
   it('finds YouTube watch URLs', () => {
-    const text = 'check this ad https://www.youtube.com/watch?v=dQw4w9WgXcQ cool right?';
+    const text =
+      'check this ad https://www.youtube.com/watch?v=dQw4w9WgXcQ cool right?';
     expect(extractVideoLinks(text)).toEqual([
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     ]);
@@ -25,7 +26,8 @@ describe('extractVideoLinks', () => {
   });
 
   it('finds vimeo, tiktok, instagram reel URLs', () => {
-    const text = 'a https://vimeo.com/12345 b https://www.tiktok.com/@x/video/987 c https://www.instagram.com/reel/CxYz/';
+    const text =
+      'a https://vimeo.com/12345 b https://www.tiktok.com/@x/video/987 c https://www.instagram.com/reel/CxYz/';
     expect(extractVideoLinks(text)).toEqual([
       'https://vimeo.com/12345',
       'https://www.tiktok.com/@x/video/987',
@@ -34,14 +36,17 @@ describe('extractVideoLinks', () => {
   });
 
   it('finds direct video file URLs', () => {
-    expect(extractVideoLinks('file https://cdn.example.com/ad.mp4 and https://x.org/clip.webm')).toEqual([
-      'https://cdn.example.com/ad.mp4',
-      'https://x.org/clip.webm',
-    ]);
+    expect(
+      extractVideoLinks(
+        'file https://cdn.example.com/ad.mp4 and https://x.org/clip.webm',
+      ),
+    ).toEqual(['https://cdn.example.com/ad.mp4', 'https://x.org/clip.webm']);
   });
 
   it('returns empty array when no video URLs present', () => {
-    expect(extractVideoLinks('hello world https://example.com/page')).toEqual([]);
+    expect(extractVideoLinks('hello world https://example.com/page')).toEqual(
+      [],
+    );
   });
 
   it('deduplicates repeated URLs', () => {
@@ -54,8 +59,12 @@ describe('extractVideoLinks', () => {
   });
 
   it('strips trailing punctuation from URLs', () => {
-    expect(extractVideoLinks('Watch https://youtu.be/abc123.')).toEqual(['https://youtu.be/abc123']);
-    expect(extractVideoLinks('See https://youtu.be/abc123, cool')).toEqual(['https://youtu.be/abc123']);
+    expect(extractVideoLinks('Watch https://youtu.be/abc123.')).toEqual([
+      'https://youtu.be/abc123',
+    ]);
+    expect(extractVideoLinks('See https://youtu.be/abc123, cool')).toEqual([
+      'https://youtu.be/abc123',
+    ]);
   });
 });
 
@@ -109,7 +118,9 @@ describe('processVideo — size/duration guardrails', () => {
     await processVideo(small, tmpDir, '');
     // videos dir exists but should have no files
     const videoDir = path.join(tmpDir, 'videos');
-    const files = fsModule.readdirSync(videoDir).filter((f) => !f.startsWith('.'));
+    const files = fsModule
+      .readdirSync(videoDir)
+      .filter((f) => !f.startsWith('.'));
     expect(files.length).toBe(0);
   });
 
@@ -147,11 +158,16 @@ describe('processVideo — full pipeline', () => {
 
   it('returns [Video] + 8 [Image: ...] frame references on success', async () => {
     const buffer = Buffer.from('fake video');
-    vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {
+    vi.mocked(child_process.execFileSync).mockImplementation(((
+      cmd: any,
+      args: any,
+    ) => {
       if (cmd === 'ffprobe') return Buffer.from('30.0\n');
       if (cmd === 'ffmpeg') {
         const argList = args as string[];
-        const out = argList.find((a) => a.endsWith('.jpg') || a.endsWith('.mp3'));
+        const out = argList.find(
+          (a) => a.endsWith('.jpg') || a.endsWith('.mp3'),
+        );
         if (out) fsModule.writeFileSync(out, Buffer.from('fake'));
         return Buffer.from('');
       }
@@ -165,17 +181,24 @@ describe('processVideo — full pipeline', () => {
     expect(result!.content).toContain('[Video: videos/');
     expect(result!.content).toContain('ad clip');
     expect(result!.content).toContain('[Transcript: unavailable]');
-    const frameMatches = result!.content.match(/\[Image: videos\/frames\/[^\]]+\]/g);
+    const frameMatches = result!.content.match(
+      /\[Image: videos\/frames\/[^\]]+\]/g,
+    );
     expect(frameMatches?.length).toBe(8);
   });
 
   it('marks transcript when ffprobe fails', async () => {
     const buffer = Buffer.from('fake video');
-    vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {
+    vi.mocked(child_process.execFileSync).mockImplementation(((
+      cmd: any,
+      args: any,
+    ) => {
       if (cmd === 'ffprobe') throw new Error('ffprobe missing');
       if (cmd === 'ffmpeg') {
         const argList = args as string[];
-        const out = argList.find((a) => a.endsWith('.jpg') || a.endsWith('.mp3'));
+        const out = argList.find(
+          (a) => a.endsWith('.jpg') || a.endsWith('.mp3'),
+        );
         if (out) fsModule.writeFileSync(out, Buffer.from('fake'));
         return Buffer.from('');
       }
@@ -184,12 +207,17 @@ describe('processVideo — full pipeline', () => {
     delete process.env.OPENAI_API_KEY;
 
     const result = await processVideo(buffer, tmpDir, '');
-    expect(result!.content).toContain('[Transcript: unavailable — could not read duration]');
+    expect(result!.content).toContain(
+      '[Transcript: unavailable — could not read duration]',
+    );
   });
 
   it('falls back to frames-only when audio extraction fails', async () => {
     const buffer = Buffer.from('fake video');
-    vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {
+    vi.mocked(child_process.execFileSync).mockImplementation(((
+      cmd: any,
+      args: any,
+    ) => {
       if (cmd === 'ffprobe') return Buffer.from('20.0\n');
       if (cmd === 'ffmpeg') {
         const argList = args as string[];
@@ -212,7 +240,10 @@ describe('processVideo — full pipeline', () => {
   it('emits only successfully extracted frame references', async () => {
     const buffer = Buffer.from('fake video');
     let frameCount = 0;
-    vi.mocked(child_process.execFileSync).mockImplementation(((cmd: any, args: any) => {
+    vi.mocked(child_process.execFileSync).mockImplementation(((
+      cmd: any,
+      args: any,
+    ) => {
       if (cmd === 'ffprobe') return Buffer.from('40.0\n');
       if (cmd === 'ffmpeg') {
         const argList = args as string[];

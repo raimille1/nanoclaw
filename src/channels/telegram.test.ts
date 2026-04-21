@@ -623,7 +623,9 @@ describe('TelegramChannel', () => {
       await channel.connect();
 
       const ctx = createMediaCtx({
-        extra: { video: { file_id: 'v1', file_size: 100, mime_type: 'video/mp4' } },
+        extra: {
+          video: { file_id: 'v1', file_size: 100, mime_type: 'video/mp4' },
+        },
       });
       await triggerMediaMessage('message:video', ctx);
 
@@ -1005,7 +1007,9 @@ describe('TelegramChannel', () => {
       expect(opts.onMessage).toHaveBeenCalledWith(
         'tg:100200300',
         expect.objectContaining({
-          content: expect.stringContaining('[Video link: https://youtu.be/abc — use watch_video tool to analyze]'),
+          content: expect.stringContaining(
+            '[Video link: https://youtu.be/abc — use watch_video tool to analyze]',
+          ),
         }),
       );
     });

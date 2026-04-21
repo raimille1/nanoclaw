@@ -68,6 +68,13 @@ export const MAX_CONCURRENT_CONTAINERS = Math.max(
   parseInt(process.env.MAX_CONCURRENT_CONTAINERS || '5', 10) || 5,
 );
 
+// Long-running task limits.
+// Minimum wall time ≈ MAX_LONG_TASK_ITERATIONS * LONG_TASK_INTERVAL_MS (about 3.3 h at defaults).
+export const LONG_TASK_INTERVAL_MS = 60_000;
+export const MAX_LONG_TASK_ITERATIONS = 200;
+export const MAX_LONG_TASK_DURATION_MS = 24 * 60 * 60 * 1000; // 24 h
+export const LONG_TASK_HEARTBEAT_TIMEOUT_MS = 30 * 60 * 1000; // 30 min
+
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

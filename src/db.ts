@@ -174,6 +174,28 @@ function createSchema(database: Database.Database): void {
   } catch {
     /* columns already exist */
   }
+
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS long_tasks (
+        id TEXT PRIMARY KEY,
+        group_folder TEXT NOT NULL,
+        chat_jid TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        scheduled_task_id TEXT,
+        iteration_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        last_heartbeat TEXT NOT NULL,
+        completed_at TEXT,
+        watchdog_pinged_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_long_tasks_status ON long_tasks(status);
+      CREATE INDEX IF NOT EXISTS idx_long_tasks_group ON long_tasks(group_folder);
+    `);
+  } catch {
+    /* already exists */
+  }
 }
 
 export function initDatabase(): void {
@@ -196,6 +218,16 @@ export function _initTestDatabase(): void {
 /** @internal - for tests only. */
 export function _closeDatabase(): void {
   db.close();
+}
+
+/** @internal - for tests only. */
+export function _rawQuery(sql: string, params: unknown[] = []): unknown[] {
+  return db.prepare(sql).all(...params);
+}
+
+/** @internal - for test/module access. Prefer helper functions in this file. */
+export function _getDb(): Database.Database {
+  return db;
 }
 
 /**

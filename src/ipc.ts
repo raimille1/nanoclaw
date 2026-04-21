@@ -3,9 +3,29 @@ import path from 'path';
 
 import { CronExpressionParser } from 'cron-parser';
 
-import { DATA_DIR, IPC_POLL_INTERVAL, TIMEZONE } from './config.js';
+import {
+  DATA_DIR,
+  IPC_POLL_INTERVAL,
+  LONG_TASK_INTERVAL_MS,
+  MAX_LONG_TASK_ITERATIONS,
+  TIMEZONE,
+} from './config.js';
 import { AvailableGroup } from './container-runner.js';
 import { createTask, deleteTask, getTaskById, updateTask } from './db.js';
+import {
+  insertLongTask,
+  setScheduledTaskId,
+  getLongTaskById,
+  updateHeartbeat,
+  incrementIteration,
+  setLongTaskStatus,
+} from './long-tasks-db.js';
+import {
+  planFilePathFromGroupDir,
+  writeInitialPlan,
+  appendCheckpoint,
+  readPlanFile,
+} from './plan-file.js';
 import { isValidGroupFolder, resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
 import { RegisteredGroup } from './types.js';
@@ -312,6 +332,14 @@ export async function processTaskIpc(
     trigger?: string;
     requiresTrigger?: boolean;
     containerConfig?: RegisteredGroup['containerConfig'];
+    // For start_long_task and related
+    goal?: string;
+    firstSteps?: string[];
+    longTaskId?: string;
+    progressNote?: string;
+    nextAction?: string;
+    result?: string;
+    finalStatus?: 'done' | 'failed';
   },
   sourceGroup: string, // Verified identity from IPC directory
   isMain: boolean, // Verified from directory path
@@ -617,6 +645,216 @@ export async function processTaskIpc(
         );
       }
       break;
+
+    case 'start_long_task': {
+      if (
+        !data.goal ||
+        !Array.isArray(data.firstSteps) ||
+        data.firstSteps.length === 0 ||
+        !data.targetJid ||
+        !data.taskId
+      ) {
+        logger.warn({ data }, 'Invalid start_long_task payload');
+        break;
+      }
+      const targetJid = data.targetJid;
+      const targetGroupEntry = registeredGroups[targetJid];
+      if (!targetGroupEntry) {
+        logger.warn(
+          { targetJid },
+          'Cannot start long task: group not registered',
+        );
+        break;
+      }
+      const targetFolder = targetGroupEntry.folder;
+      if (!isMain && targetFolder !== sourceGroup) {
+        logger.warn(
+          { sourceGroup, targetFolder },
+          'Unauthorized start_long_task attempt blocked',
+        );
+        break;
+      }
+
+      const now = new Date().toISOString();
+      const longId = data.taskId;
+
+      insertLongTask({
+        id: longId,
+        group_folder: targetFolder,
+        chat_jid: targetJid,
+        goal: data.goal,
+        created_at: now,
+        last_heartbeat: now,
+      });
+
+      // Write initial plan.md
+      const groupDir = resolveGroupFolderPath(targetFolder);
+      const planPath = planFilePathFromGroupDir(groupDir, longId);
+      writeInitialPlan(planPath, {
+        goal: data.goal,
+        firstSteps: data.firstSteps,
+        iteration: 0,
+        maxIterations: MAX_LONG_TASK_ITERATIONS,
+      });
+
+      // Schedule the resume-loop task
+      const scheduledId = `task-long-${longId}`;
+      const nextRun = new Date(
+        Date.now() + LONG_TASK_INTERVAL_MS,
+      ).toISOString();
+      const promptTemplate = `Resume long task ${longId}. Read tasks/${longId}/plan.md. Continue from the line tagged <NEXT>. When you finish that step, call the checkpoint MCP tool with task_id="${longId}". When the whole goal is achieved, call complete_long_task. If impossible, call complete_long_task with status="failed".`;
+      createTask({
+        id: scheduledId,
+        group_folder: targetFolder,
+        chat_jid: targetJid,
+        prompt: promptTemplate,
+        script: null,
+        schedule_type: 'interval',
+        schedule_value: String(LONG_TASK_INTERVAL_MS),
+        context_mode: 'group',
+        next_run: nextRun,
+        status: 'active',
+        created_at: now,
+      });
+      setScheduledTaskId(longId, scheduledId);
+      deps.onTasksChanged();
+      logger.info(
+        { longTaskId: longId, scheduledId, targetFolder },
+        'Long task started',
+      );
+      break;
+    }
+
+    case 'checkpoint_long_task': {
+      if (!data.longTaskId || !data.progressNote || !data.nextAction) {
+        logger.warn({ data }, 'Invalid checkpoint_long_task payload');
+        break;
+      }
+      const lt = getLongTaskById(data.longTaskId);
+      if (!lt) {
+        logger.warn({ id: data.longTaskId }, 'Long task not found');
+        break;
+      }
+      if (lt.status !== 'active') {
+        logger.warn(
+          { id: data.longTaskId, status: lt.status },
+          'Checkpoint on non-active long task ignored',
+        );
+        break;
+      }
+      if (!isMain && lt.group_folder !== sourceGroup) {
+        logger.warn(
+          { sourceGroup, longTaskId: data.longTaskId },
+          'Unauthorized checkpoint_long_task attempt blocked',
+        );
+        break;
+      }
+
+      const groupDir = resolveGroupFolderPath(lt.group_folder);
+      const planPath = planFilePathFromGroupDir(groupDir, data.longTaskId);
+
+      // Plan file missing = external corruption → abandon per spec.
+      if (readPlanFile(planPath) === null) {
+        const abandonAt = new Date().toISOString();
+        setLongTaskStatus(data.longTaskId, 'abandoned', abandonAt);
+        if (lt.scheduled_task_id) {
+          deleteTask(lt.scheduled_task_id);
+          deps.onTasksChanged();
+        }
+        logger.warn(
+          { longTaskId: data.longTaskId, planPath },
+          'plan.md missing — long task abandoned',
+        );
+        try {
+          await deps.sendMessage(
+            lt.chat_jid,
+            `⚠️ Long task ${data.longTaskId} was abandoned: its plan.md is missing or unreadable.`,
+          );
+        } catch (err) {
+          logger.error({ err }, 'Failed to send abandonment notice');
+        }
+        break;
+      }
+
+      const now = new Date().toISOString();
+      incrementIteration(data.longTaskId);
+      updateHeartbeat(data.longTaskId, now);
+
+      try {
+        appendCheckpoint(planPath, {
+          progressNote: data.progressNote,
+          nextAction: data.nextAction,
+          at: now,
+          iteration: lt.iteration_count + 1,
+          maxIterations: MAX_LONG_TASK_ITERATIONS,
+        });
+      } catch (err) {
+        logger.error(
+          { err, longTaskId: data.longTaskId },
+          'Failed to append checkpoint to plan.md',
+        );
+      }
+
+      // User-facing status ping.
+      const statusMsg = `✓ ${data.progressNote}\n→ Next: ${data.nextAction}\n(iter ${lt.iteration_count + 1}/${MAX_LONG_TASK_ITERATIONS})`;
+      try {
+        await deps.sendMessage(lt.chat_jid, statusMsg);
+      } catch (err) {
+        logger.error({ err }, 'Failed to send checkpoint status');
+      }
+      break;
+    }
+
+    case 'complete_long_task': {
+      if (!data.longTaskId) {
+        logger.warn({ data }, 'Invalid complete_long_task payload');
+        break;
+      }
+      const lt = getLongTaskById(data.longTaskId);
+      if (!lt) {
+        logger.warn({ id: data.longTaskId }, 'Long task not found');
+        break;
+      }
+      if (lt.status !== 'active') {
+        logger.warn(
+          { id: data.longTaskId, status: lt.status },
+          'Complete on non-active long task ignored',
+        );
+        break;
+      }
+      if (!isMain && lt.group_folder !== sourceGroup) {
+        logger.warn(
+          { sourceGroup, longTaskId: data.longTaskId },
+          'Unauthorized complete_long_task attempt blocked',
+        );
+        break;
+      }
+
+      const finalStatus: 'done' | 'failed' =
+        data.finalStatus === 'failed' ? 'failed' : 'done';
+      const now = new Date().toISOString();
+      setLongTaskStatus(data.longTaskId, finalStatus, now);
+
+      if (lt.scheduled_task_id) {
+        deleteTask(lt.scheduled_task_id);
+        deps.onTasksChanged();
+      }
+
+      const prefix =
+        finalStatus === 'done' ? '✅ Task complete.' : '❌ Task failed.';
+      const text = data.result ? `${prefix}\n${data.result}` : prefix;
+      try {
+        await deps.sendMessage(lt.chat_jid, text);
+      } catch (err) {
+        logger.error({ err }, 'Failed to send completion message');
+      }
+
+      logger.info(
+        { longTaskId: data.longTaskId, finalStatus },
+        'Long task completed',
+      );
+      break;
+    }
 
     default:
       logger.warn({ type: data.type }, 'Unknown IPC task type');

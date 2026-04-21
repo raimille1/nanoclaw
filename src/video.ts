@@ -27,13 +27,18 @@ function probeDuration(filePath: string): number | null {
     const out = execFileSync(
       'ffprobe',
       [
-        '-v', 'error',
-        '-show_entries', 'format=duration',
-        '-of', 'default=noprint_wrappers=1:nokey=1',
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'default=noprint_wrappers=1:nokey=1',
         filePath,
       ],
       { timeout: 15_000 },
-    ).toString().trim();
+    )
+      .toString()
+      .trim();
     const n = parseFloat(out);
     return Number.isFinite(n) ? n : null;
   } catch (err) {
@@ -50,11 +55,15 @@ function extractAudio(videoPath: string, outPath: string): boolean {
       'ffmpeg',
       [
         '-y',
-        '-i', videoPath,
+        '-i',
+        videoPath,
         '-vn',
-        '-ac', '1',
-        '-ar', '16000',
-        '-b:a', '32k',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '32k',
         outPath,
       ],
       { timeout: 120_000, stdio: 'ignore' },
@@ -83,11 +92,16 @@ function extractFrames(
         'ffmpeg',
         [
           '-y',
-          '-ss', ts.toFixed(2),
-          '-i', videoPath,
-          '-frames:v', '1',
-          '-vf', 'scale=1024:-1',
-          '-q:v', '3',
+          '-ss',
+          ts.toFixed(2),
+          '-i',
+          videoPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          'scale=1024:-1',
+          '-q:v',
+          '3',
           framePath,
         ],
         { timeout: 30_000, stdio: 'ignore' },
@@ -136,7 +150,11 @@ export async function processVideo(
 
   const duration = probeDuration(filePath);
   if (duration !== null && duration > MAX_DURATION_SEC) {
-    try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      /* ignore */
+    }
     return {
       content: `[Video: too large — max 50MB/10min]${trailingCaption}`,
       relativePath: '',
@@ -148,7 +166,10 @@ export async function processVideo(
 
   let effectiveDuration = duration ?? 0;
   if (duration === null) {
-    logger.warn({ filePath }, 'ffprobe unavailable — frames will cluster at start');
+    logger.warn(
+      { filePath },
+      'ffprobe unavailable — frames will cluster at start',
+    );
     effectiveDuration = 0;
     transcriptLine = '[Transcript: unavailable — could not read duration]';
   }
@@ -166,11 +187,17 @@ export async function processVideo(
         try {
           const savedPath = path.join(groupDir, audioResult.relativePath);
           if (fs.existsSync(savedPath)) fs.unlinkSync(savedPath);
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }
     }
   } finally {
-    try { if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath); } catch { /* ignore */ }
+    try {
+      if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath);
+    } catch {
+      /* ignore */
+    }
   }
 
   // Frames
