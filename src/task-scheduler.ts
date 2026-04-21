@@ -3,6 +3,7 @@ import { CronExpressionParser } from 'cron-parser';
 import fs from 'fs';
 
 import { ASSISTANT_NAME, SCHEDULER_POLL_INTERVAL, TIMEZONE } from './config.js';
+import { runWatchdogTick } from './long-task-watchdog.js';
 import {
   ContainerOutput,
   runContainerAgent,
@@ -251,31 +252,47 @@ export function startSchedulerLoop(deps: SchedulerDependencies): void {
   logger.info('Scheduler loop started');
 
   const loop = async () => {
-    try {
-      const dueTasks = getDueTasks();
-      if (dueTasks.length > 0) {
-        logger.info({ count: dueTasks.length }, 'Found due tasks');
-      }
-
-      for (const task of dueTasks) {
-        // Re-check task status in case it was paused/cancelled
-        const currentTask = getTaskById(task.id);
-        if (!currentTask || currentTask.status !== 'active') {
-          continue;
-        }
-
-        deps.queue.enqueueTask(currentTask.chat_jid, currentTask.id, () =>
-          runTask(currentTask, deps),
-        );
-      }
-    } catch (err) {
-      logger.error({ err }, 'Error in scheduler loop');
-    }
-
+    await schedulerTick(deps);
     setTimeout(loop, SCHEDULER_POLL_INTERVAL);
   };
 
   loop();
+}
+
+async function schedulerTick(deps: SchedulerDependencies): Promise<void> {
+  try {
+    await runWatchdogTick({ now: new Date(), sendMessage: deps.sendMessage });
+  } catch (err) {
+    logger.error({ err }, 'Long-task watchdog tick failed');
+  }
+
+  try {
+    const dueTasks = getDueTasks();
+    if (dueTasks.length > 0) {
+      logger.info({ count: dueTasks.length }, 'Found due tasks');
+    }
+
+    for (const task of dueTasks) {
+      // Re-check task status in case it was paused/cancelled
+      const currentTask = getTaskById(task.id);
+      if (!currentTask || currentTask.status !== 'active') {
+        continue;
+      }
+
+      deps.queue.enqueueTask(currentTask.chat_jid, currentTask.id, () =>
+        runTask(currentTask, deps),
+      );
+    }
+  } catch (err) {
+    logger.error({ err }, 'Error in scheduler loop');
+  }
+}
+
+/** @internal - for tests only. */
+export async function _runSchedulerLoopOnceForTests(
+  deps: SchedulerDependencies,
+): Promise<void> {
+  await schedulerTick(deps);
 }
 
 /** @internal - for tests only. */
