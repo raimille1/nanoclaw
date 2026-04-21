@@ -6,9 +6,11 @@ import { ASSISTANT_NAME, SCHEDULER_POLL_INTERVAL, TIMEZONE } from './config.js';
 import {
   ContainerOutput,
   runContainerAgent,
+  sessionExistsOnDisk,
   writeTasksSnapshot,
 } from './container-runner.js';
 import {
+  clearSession,
   getAllTasks,
   getDueTasks,
   getTaskById,
@@ -152,8 +154,17 @@ async function runTask(
 
   // For group context mode, use the group's current session
   const sessions = deps.getSessions();
-  const sessionId =
+  let sessionId =
     task.context_mode === 'group' ? sessions[task.group_folder] : undefined;
+  if (sessionId && !sessionExistsOnDisk(task.group_folder, sessionId)) {
+    logger.warn(
+      { group: task.group_folder, sessionId, taskId: task.id },
+      'Stale session reference (file missing on disk), clearing and starting fresh',
+    );
+    clearSession(task.group_folder);
+    delete sessions[task.group_folder];
+    sessionId = undefined;
+  }
 
   // After the task produces a result, close the container promptly.
   // Tasks are single-turn — no need to wait IDLE_TIMEOUT (30 min) for the

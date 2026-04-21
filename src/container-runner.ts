@@ -37,6 +37,32 @@ const onecli = new OneCLI({ url: ONECLI_URL });
 const OUTPUT_START_MARKER = '---NANOCLAW_OUTPUT_START---';
 const OUTPUT_END_MARKER = '---NANOCLAW_OUTPUT_END---';
 
+/**
+ * Checks whether a session ID still has a conversation file on disk.
+ * The Claude Agent SDK exits with code 1 on `--resume <id>` if the file
+ * is missing, so we verify before spawning. The SDK encodes the container
+ * cwd (`/workspace/group`) as `-workspace-group/`, but other project dirs
+ * may appear if cwd ever changes, so we scan any subdirectory of projects/.
+ */
+export function sessionExistsOnDisk(
+  groupFolder: string,
+  sessionId: string,
+): boolean {
+  const projectsDir = path.join(
+    DATA_DIR,
+    'sessions',
+    groupFolder,
+    '.claude',
+    'projects',
+  );
+  if (!fs.existsSync(projectsDir)) return false;
+  for (const projectDir of fs.readdirSync(projectsDir)) {
+    const candidate = path.join(projectsDir, projectDir, `${sessionId}.jsonl`);
+    if (fs.existsSync(candidate)) return true;
+  }
+  return false;
+}
+
 export interface ContainerInput {
   prompt: string;
   sessionId?: string;

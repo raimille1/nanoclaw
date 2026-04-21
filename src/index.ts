@@ -23,6 +23,7 @@ import {
 import {
   ContainerOutput,
   runContainerAgent,
+  sessionExistsOnDisk,
   writeGroupsSnapshot,
   writeTasksSnapshot,
 } from './container-runner.js';
@@ -540,7 +541,16 @@ async function runAgent(
       }
     : undefined;
   const isMain = group.isMain === true;
-  const sessionId = sessions[group.folder];
+  let sessionId: string | undefined = sessions[group.folder];
+  if (sessionId && !sessionExistsOnDisk(group.folder, sessionId)) {
+    logger.warn(
+      { group: group.name, sessionId },
+      'Stale session reference (file missing on disk), clearing and starting fresh',
+    );
+    clearSession(group.folder);
+    delete sessions[group.folder];
+    sessionId = undefined;
+  }
 
   // Update tasks snapshot for container to read (filtered by group)
   const tasks = getAllTasks();
