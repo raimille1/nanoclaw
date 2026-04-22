@@ -67,10 +67,7 @@ export async function runWatchdogTick(deps: WatchdogDeps): Promise<void> {
           );
           setWatchdogPinged(lt.id, nowIso);
         } catch (err) {
-          logger.error(
-            { err, longTaskId: lt.id },
-            'Watchdog ping send failed',
-          );
+          logger.error({ err, longTaskId: lt.id }, 'Watchdog ping send failed');
         }
       }
     }

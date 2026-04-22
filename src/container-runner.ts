@@ -280,8 +280,7 @@ function buildVolumeMounts(
         )
       : 0;
     const needsCopy =
-      !fs.existsSync(groupAgentRunnerDir) ||
-      newestSrcMtime > oldestCachedMtime;
+      !fs.existsSync(groupAgentRunnerDir) || newestSrcMtime > oldestCachedMtime;
     if (needsCopy) {
       fs.cpSync(agentRunnerSrc, groupAgentRunnerDir, { recursive: true });
     }

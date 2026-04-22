@@ -2,11 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 
-import {
-  _initTestDatabase,
-  getTaskById,
-  setRegisteredGroup,
-} from './db.js';
+import { _initTestDatabase, getTaskById, setRegisteredGroup } from './db.js';
 import { processTaskIpc, IpcDeps } from './ipc.js';
 import { getLongTaskById } from './long-tasks-db.js';
 import { resolveGroupFolderPath } from './group-folder.js';
