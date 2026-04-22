@@ -394,7 +394,7 @@ SCHEDULE VALUE FORMAT (all times are LOCAL timezone):
     schedule_value: z.string().describe('cron: "*/5 * * * *" | interval: milliseconds like "300000" | once: local timestamp like "2026-02-01T15:30:00" (no Z suffix!)'),
     context_mode: z.enum(['group', 'isolated']).default('group').describe('group=runs with chat history and memory, isolated=fresh session (include context in prompt)'),
     target_group_jid: z.string().optional().describe('(Main group only) JID of the group to schedule the task for. Defaults to the current group.'),
-    script: z.string().optional().describe('Optional bash script to run before waking the agent. Script must output JSON on the last line of stdout: { "wakeAgent": boolean, "data"?: any }. If wakeAgent is false, the agent is not called. Test your script with bash -c "..." before scheduling.'),
+    script: z.string().optional().describe('Optional pre-script to run before waking the agent. Defaults to bash. For other interpreters (e.g. node, python3), start the script with a shebang line like "#!/usr/bin/env node". The script MUST output JSON on the last line of stdout: { "wakeAgent": boolean, "data"?: any }. If wakeAgent is false, the agent is not called. Any non-zero exit, bad JSON, or missing wakeAgent boolean is treated as a task error. Test your script before scheduling.'),
   },
   async (args) => {
     // Validate schedule_value before writing IPC

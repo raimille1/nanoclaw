@@ -383,37 +383,89 @@ The task will run in that group's context with access to their files and memory.
 
 ## Task Scripts
 
-For any recurring task, use `schedule_task`. Frequent agent invocations — especially multiple times a day — consume API credits and can risk account restrictions. If a simple check can determine whether action is needed, add a `script` — it runs first, and the agent is only called when the check passes. This keeps invocations to a minimum.
+For any recurring task, use `schedule_task`. Frequent agent invocations consume API credits and risk rate limits. If a simple check can determine whether action is needed, add a `script` — it runs first, the agent is only called when the check passes.
 
 ### How it works
 
-1. You provide a bash `script` alongside the `prompt` when scheduling
-2. When the task fires, the script runs first (30-second timeout)
-3. Script prints JSON to stdout: `{ "wakeAgent": true/false, "data": {...} }`
-4. If `wakeAgent: false` — nothing happens, task waits for next run
-5. If `wakeAgent: true` — you wake up and receive the script's data + prompt
+1. You provide a `script` alongside the `prompt` when scheduling.
+2. When the task fires, the script runs first (30-second timeout).
+3. Script MUST print JSON on the last line of stdout: `{ "wakeAgent": true|false, "data"?: ... }`.
+4. `wakeAgent: false` → nothing else happens. `wakeAgent: true` → agent wakes with script's `data` + prompt.
 
-### Always test your script first
+### Script interpreter
 
-Before scheduling, run the script in your sandbox to verify it works:
+**Scripts default to bash.** For another interpreter, start the script with a shebang on the very first line:
+
+- `#!/usr/bin/env node` — Node.js
+- `#!/usr/bin/env python3` — Python 3
+- no shebang → bash
+
+Never mix languages. A script starting with `const` or `require(` without a `#!/usr/bin/env node` shebang is interpreted as bash, fails with a syntax error, and the task is logged as an **error**.
+
+### Always test before scheduling
+
+Write the script to a file and execute it the same way the scheduler will:
 
 ```bash
-bash -c 'node --input-type=module -e "
-  const r = await fetch(\"https://api.github.com/repos/owner/repo/pulls?state=open\");
-  const prs = await r.json();
-  console.log(JSON.stringify({ wakeAgent: prs.length > 0, data: prs.slice(0, 5) }));
-"'
+cat > /tmp/test.js <<'EOF'
+#!/usr/bin/env node
+const r = await fetch('https://api.github.com/repos/owner/repo/pulls?state=open');
+const prs = await r.json();
+console.log(JSON.stringify({ wakeAgent: prs.length > 0, data: prs.slice(0, 5) }));
+EOF
+chmod +x /tmp/test.js && /tmp/test.js
 ```
 
-### When NOT to use scripts
+The last line MUST be valid JSON with a `wakeAgent` boolean.
 
-If a task requires your judgment every time (daily briefings, reminders, reports), skip the script — just use a regular prompt.
+### Reminders MUST be direct-send
 
-### Frequent task guidance
+**Any task whose purpose is to notify or remind the user MUST send the message from the script itself** using the Telegram Bot API — never relying on an LLM agent call. Agent invocations fail silently on usage/rate limits or container crashes. Direct-send costs zero API credits.
 
-If a user wants tasks running more than ~2x daily and a script can't reduce agent wake-ups:
+Look up the user's chat ID in `/workspace/ipc/available_groups.json` (strip the channel prefix from the JID).
 
-- Explain that each wake-up uses API credits and risks rate limits
-- Suggest restructuring with a script that checks the condition first
-- If the user needs an LLM to evaluate data, suggest using an API key with direct Anthropic API calls inside the script
-- Help the user find the minimum viable frequency
+**Node pattern**:
+
+```
+#!/usr/bin/env node
+const fs = require('fs');
+const env = fs.readFileSync('/workspace/project/data/env/env', 'utf8');
+const token = (env.match(/TELEGRAM_BOT_TOKEN=(.+)/) || [])[1]?.trim();
+const chatId = '<USER_CHAT_ID>';
+
+(async () => {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: '...', parse_mode: 'Markdown' }),
+    });
+    const ok = (await res.json()).ok === true;
+    console.log(JSON.stringify({ wakeAgent: !ok }));
+  } catch (e) {
+    console.log(JSON.stringify({ wakeAgent: true }));
+  }
+})();
+```
+
+**Bash pattern**:
+
+```bash
+TOKEN=$(grep -E '^TELEGRAM_BOT_TOKEN=' /workspace/project/data/env/env | cut -d= -f2-)
+BODY='{"chat_id":"<USER_CHAT_ID>","text":"...","parse_mode":"Markdown"}'
+RESPONSE=$(curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+  -H 'Content-Type: application/json' --data-raw "$BODY" 2>&1) || RESPONSE=""
+if echo "$RESPONSE" | grep -q '"ok":true'; then
+  echo '{"wakeAgent":false}'
+else
+  echo '{"wakeAgent":true}'
+fi
+```
+
+### When to skip the script
+
+Only tasks that require LLM judgment every run (briefings, research, analytics). Simple notifications must always use a direct-send script.
+
+### Frequent-task guidance
+
+Tasks running >2x daily that can't be reduced via a script check: explain the cost, restructure the script to filter, or call the Anthropic API directly from the script (not the agent) if an LLM is required.

@@ -106,36 +106,100 @@ For any recurring task, use `schedule_task`. Frequent agent invocations — espe
 
 ### How it works
 
-1. You provide a bash `script` alongside the `prompt` when scheduling
-2. When the task fires, the script runs first (30-second timeout)
-3. Script prints JSON to stdout: `{ "wakeAgent": true/false, "data": {...} }`
-4. If `wakeAgent: false` — nothing happens, task waits for next run
-5. If `wakeAgent: true` — you wake up and receive the script's data + prompt
+1. You provide a `script` alongside the `prompt` when scheduling.
+2. When the task fires, the script runs first (30-second timeout).
+3. Script MUST print JSON on the last line of stdout: `{ "wakeAgent": true|false, "data"?: ... }`.
+4. If `wakeAgent: false` — nothing else happens, task waits for next run.
+5. If `wakeAgent: true` — the agent wakes up and receives the script's `data` + prompt.
 
-### Always test your script first
+### Script interpreter — this is where agents fail
 
-Before scheduling, run the script in your sandbox to verify it works:
+**Scripts default to bash.** To use a different interpreter, start the script with a shebang on the very first line:
+
+- `#!/usr/bin/env node` — Node.js
+- `#!/usr/bin/env python3` — Python 3
+- no shebang → bash (the default)
+
+**Never mix languages.** A script that starts with `const` or `require(` without a `#!/usr/bin/env node` shebang will be interpreted as bash, fail with a syntax error, and the task run will be logged as an error. This previously caused reminders to fail silently for weeks.
+
+### Always test your script before scheduling
+
+Write the script to a file and execute it as you intend for it to run. Example:
 
 ```bash
-bash -c 'node --input-type=module -e "
-  const r = await fetch(\"https://api.github.com/repos/owner/repo/pulls?state=open\");
-  const prs = await r.json();
-  console.log(JSON.stringify({ wakeAgent: prs.length > 0, data: prs.slice(0, 5) }));
-"'
+cat > /tmp/test.js <<'EOF'
+#!/usr/bin/env node
+const r = await fetch('https://api.github.com/repos/owner/repo/pulls?state=open');
+const prs = await r.json();
+console.log(JSON.stringify({ wakeAgent: prs.length > 0, data: prs.slice(0, 5) }));
+EOF
+chmod +x /tmp/test.js && /tmp/test.js
 ```
 
-### When NOT to use scripts
+If it does not print valid JSON ending in `"wakeAgent":...}` on the last line, fix it before scheduling.
 
-If a task requires your judgment every time (daily briefings, reminders, reports), skip the script — just use a regular prompt.
+### Reminders MUST be resilient — always use a direct-send script
+
+**Any task whose purpose is to notify or remind the user MUST send the message directly from the script** using the Telegram Bot API — never relying on an LLM agent call.
+
+Why: agent invocations can fail silently due to Claude usage limits, API rate limits, or container crashes. A reminder that depends on an LLM is not a reliable reminder. Direct-send uses zero API credits and can't be throttled.
+
+Pick one pattern:
+
+**Node** (easier for JSON/emoji/complex logic):
+
+```
+#!/usr/bin/env node
+const fs = require('fs');
+const env = fs.readFileSync('/workspace/project/data/env/env', 'utf8');
+const token = (env.match(/TELEGRAM_BOT_TOKEN=(.+)/) || [])[1]?.trim();
+const chatId = '<USER_TELEGRAM_ID>';  // look it up in registered_groups.json
+
+(async () => {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: '...', parse_mode: 'Markdown' }),
+    });
+    const ok = (await res.json()).ok === true;
+    console.log(JSON.stringify({ wakeAgent: !ok }));  // wake agent only if send failed
+  } catch (e) {
+    console.log(JSON.stringify({ wakeAgent: true }));  // fallback on network failure
+  }
+})();
+```
+
+**Bash** (lower overhead, no shebang needed):
+
+```bash
+TOKEN=$(grep -E '^TELEGRAM_BOT_TOKEN=' /workspace/project/data/env/env | cut -d= -f2-)
+BODY='{"chat_id":"<USER_TELEGRAM_ID>","text":"...","parse_mode":"Markdown"}'
+RESPONSE=$(curl -sS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+  -H 'Content-Type: application/json' --data-raw "$BODY" 2>&1) || RESPONSE=""
+if echo "$RESPONSE" | grep -q '"ok":true'; then
+  echo '{"wakeAgent":false}'
+else
+  echo '{"wakeAgent":true}'
+fi
+```
+
+The chat ID for the current group is in `/workspace/ipc/available_groups.json` (strip the `tg:` / `wa:` prefix from the JID).
+
+### When to skip the script
+
+Only tasks that require the LLM's judgment every single run should skip the script — for example: weekly briefings that query + summarize + format, competitor research, analytics reports where the interpretation changes.
+
+Simple "send a fixed message at time X" or "check condition Y and ping me" tasks should always use a direct-send script.
 
 ### Frequent task guidance
 
-If a user wants tasks running more than ~2x daily and a script can't reduce agent wake-ups:
+If a task would run more than ~2x daily and a script can't reduce agent wake-ups:
 
-- Explain that each wake-up uses API credits and risks rate limits
-- Suggest restructuring with a script that checks the condition first
-- If the user needs an LLM to evaluate data, suggest using an API key with direct Anthropic API calls inside the script
-- Help the user find the minimum viable frequency
+- Explain that each wake-up uses API credits and risks rate limits.
+- Restructure with a script that checks the condition first.
+- If the LLM must evaluate data, call the Anthropic API directly from the script with an API key, not the agent.
+- Help the user find the minimum viable frequency.
 
 ---
 

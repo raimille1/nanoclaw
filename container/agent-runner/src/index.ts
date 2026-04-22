@@ -528,16 +528,24 @@ async function runQuery(
 interface ScriptResult {
   wakeAgent: boolean;
   data?: unknown;
+  scriptFailed?: boolean;
+  failureReason?: string;
 }
 
 const SCRIPT_TIMEOUT_MS = 30_000;
 
-async function runScript(script: string): Promise<ScriptResult | null> {
-  const scriptPath = '/tmp/task-script.sh';
+async function runScript(script: string): Promise<ScriptResult> {
+  // Honor a shebang so scripts can pick their interpreter (bash, node, etc.).
+  // Scripts without a shebang are executed as bash for backwards compatibility.
+  const hasShebang = script.startsWith('#!');
+  const scriptPath = hasShebang ? '/tmp/task-script' : '/tmp/task-script.sh';
   fs.writeFileSync(scriptPath, script, { mode: 0o755 });
 
+  const file = hasShebang ? scriptPath : 'bash';
+  const args = hasShebang ? [] : [scriptPath];
+
   return new Promise((resolve) => {
-    execFile('bash', [scriptPath], {
+    execFile(file, args, {
       timeout: SCRIPT_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
       env: process.env,
@@ -547,28 +555,31 @@ async function runScript(script: string): Promise<ScriptResult | null> {
       }
 
       if (error) {
-        log(`Script error: ${error.message}`);
-        return resolve(null);
+        const reason = `script execution error: ${error.message}`;
+        log(reason);
+        return resolve({ wakeAgent: false, scriptFailed: true, failureReason: reason });
       }
 
-      // Parse last non-empty line of stdout as JSON
       const lines = stdout.trim().split('\n');
       const lastLine = lines[lines.length - 1];
       if (!lastLine) {
-        log('Script produced no output');
-        return resolve(null);
+        const reason = 'script produced no output';
+        log(reason);
+        return resolve({ wakeAgent: false, scriptFailed: true, failureReason: reason });
       }
 
       try {
         const result = JSON.parse(lastLine);
         if (typeof result.wakeAgent !== 'boolean') {
-          log(`Script output missing wakeAgent boolean: ${lastLine.slice(0, 200)}`);
-          return resolve(null);
+          const reason = `script output missing wakeAgent boolean: ${lastLine.slice(0, 200)}`;
+          log(reason);
+          return resolve({ wakeAgent: false, scriptFailed: true, failureReason: reason });
         }
         resolve(result as ScriptResult);
       } catch {
-        log(`Script output is not valid JSON: ${lastLine.slice(0, 200)}`);
-        resolve(null);
+        const reason = `script output is not valid JSON: ${lastLine.slice(0, 200)}`;
+        log(reason);
+        resolve({ wakeAgent: false, scriptFailed: true, failureReason: reason });
       }
     });
   });
@@ -723,17 +734,23 @@ async function main(): Promise<void> {
     log('Running task script...');
     const scriptResult = await runScript(containerInput.script);
 
-    if (!scriptResult || !scriptResult.wakeAgent) {
-      const reason = scriptResult ? 'wakeAgent=false' : 'script error/no output';
-      log(`Script decided not to wake agent: ${reason}`);
+    if (scriptResult.scriptFailed) {
+      // Surface script failures so the host's run log shows an error,
+      // not a silent 'success'. Otherwise broken scripts decay unnoticed.
       writeOutput({
-        status: 'success',
+        status: 'error',
         result: null,
+        error: scriptResult.failureReason || 'script failed',
       });
       return;
     }
 
-    // Script says wake agent — enrich prompt with script data
+    if (!scriptResult.wakeAgent) {
+      log('Script decided not to wake agent');
+      writeOutput({ status: 'success', result: null });
+      return;
+    }
+
     log(`Script wakeAgent=true, enriching prompt with data`);
     prompt = `[SCHEDULED TASK]\n\nScript output:\n${JSON.stringify(scriptResult.data, null, 2)}\n\nInstructions:\n${containerInput.prompt}`;
   }
