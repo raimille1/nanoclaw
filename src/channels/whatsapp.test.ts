@@ -896,6 +896,11 @@ describe('WhatsAppChannel', () => {
       expect(channel.ownsJid('12345@s.whatsapp.net')).toBe(true);
     });
 
+    it('owns @lid JIDs (first-contact LID before PN mapping is built)', () => {
+      const channel = new WhatsAppChannel(createTestOpts());
+      expect(channel.ownsJid('244443852603424@lid')).toBe(true);
+    });
+
     it('does not own Telegram JIDs', () => {
       const channel = new WhatsAppChannel(createTestOpts());
       expect(channel.ownsJid('tg:12345')).toBe(false);

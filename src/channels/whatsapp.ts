@@ -387,7 +387,16 @@ export class WhatsAppChannel implements Channel {
   }
 
   ownsJid(jid: string): boolean {
-    return jid.endsWith('@g.us') || jid.endsWith('@s.whatsapp.net');
+    // @g.us = group chat, @s.whatsapp.net = phone JID, @lid = LID JID.
+    // LID JIDs appear on first contact when Baileys hasn't yet built a
+    // PN→LID mapping in signalRepository, so translation in handleInbound()
+    // returns the LID unchanged. The orchestrator still needs to route the
+    // chat through the WhatsApp channel.
+    return (
+      jid.endsWith('@g.us') ||
+      jid.endsWith('@s.whatsapp.net') ||
+      jid.endsWith('@lid')
+    );
   }
 
   async disconnect(): Promise<void> {
