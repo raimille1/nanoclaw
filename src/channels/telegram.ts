@@ -1,4 +1,3 @@
-import fs from 'fs';
 import https from 'https';
 import { Api, Bot, InputFile } from 'grammy';
 
@@ -680,11 +679,7 @@ export class TelegramChannel implements Channel {
       const options: Record<string, unknown> = {};
       if (threadId) options.message_thread_id = parseInt(threadId, 10);
       if (caption) options.caption = caption;
-      await this.bot.api.sendPhoto(
-        numericId,
-        new InputFile(fs.createReadStream(filePath)),
-        options,
-      );
+      await this.bot.api.sendPhoto(numericId, new InputFile(filePath), options);
       logger.info({ jid, filePath }, 'Telegram image sent');
     } catch (err) {
       logger.error({ jid, filePath, err }, 'Failed to send Telegram image');
@@ -706,11 +701,7 @@ export class TelegramChannel implements Channel {
       const options: Record<string, unknown> = {};
       if (threadId) options.message_thread_id = parseInt(threadId, 10);
       if (caption) options.caption = caption;
-      await this.bot.api.sendVoice(
-        numericId,
-        new InputFile(fs.createReadStream(filePath)),
-        options,
-      );
+      await this.bot.api.sendVoice(numericId, new InputFile(filePath), options);
       logger.info({ jid, filePath }, 'Telegram audio sent');
     } catch (err) {
       logger.error({ jid, filePath, err }, 'Failed to send Telegram audio');
@@ -734,7 +725,7 @@ export class TelegramChannel implements Channel {
       if (caption) options.caption = caption;
       await this.bot.api.sendDocument(
         numericId,
-        new InputFile(fs.createReadStream(filePath)),
+        new InputFile(filePath),
         options,
       );
       logger.info({ jid, filePath }, 'Telegram document sent');

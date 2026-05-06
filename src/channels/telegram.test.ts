@@ -69,6 +69,9 @@ vi.mock('grammy', () => ({
       sendMessage: vi.fn().mockResolvedValue(undefined),
       sendChatAction: vi.fn().mockResolvedValue(undefined),
       getFile: vi.fn().mockResolvedValue({}),
+      sendPhoto: vi.fn().mockResolvedValue(undefined),
+      sendVoice: vi.fn().mockResolvedValue(undefined),
+      sendDocument: vi.fn().mockResolvedValue(undefined),
     };
 
     constructor(token: string) {
@@ -95,6 +98,23 @@ vi.mock('grammy', () => ({
     }
 
     stop() {}
+  },
+  // Mimics grammy's InputFile filename derivation: explicit `filename` arg
+  // wins; otherwise basename of the path string; streams/buffers yield undefined.
+  InputFile: class MockInputFile {
+    fileData: unknown;
+    filename: string | undefined;
+    constructor(file: unknown, filename?: string) {
+      this.fileData = file;
+      if (filename !== undefined) {
+        this.filename = filename;
+      } else if (typeof file === 'string') {
+        const idx = file.lastIndexOf('/');
+        this.filename = idx >= 0 ? file.slice(idx + 1) : file;
+      } else {
+        this.filename = undefined;
+      }
+    }
   },
 }));
 
@@ -1136,6 +1156,62 @@ describe('TelegramChannel', () => {
         expect.any(String),
         'mp4',
       );
+    });
+  });
+
+  // --- Outbound media filename preservation ---
+  // Regression: grammy's `new InputFile(fs.createReadStream(path))` sends the
+  // upload with no filename, so Telegram defaults to "document.DAT" / "file.dat".
+  // The basename of the agent-provided path must reach Telegram so users see
+  // the correct name and extension (.pdf, .mp3, .png, etc.).
+
+  describe('outbound media filenames', () => {
+    it('sendDocument preserves basename and extension', async () => {
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      await channel.sendDocument(
+        'tg:100200300',
+        '/groups/test-group/output/quarterly-report.pdf',
+        'Q1 numbers',
+      );
+
+      expect(currentBot().api.sendDocument).toHaveBeenCalledTimes(1);
+      const call = currentBot().api.sendDocument.mock.calls[0];
+      expect(call[0]).toBe('100200300');
+      expect(call[1].filename).toBe('quarterly-report.pdf');
+      expect(call[2]).toEqual({ caption: 'Q1 numbers' });
+    });
+
+    it('sendImage preserves basename and extension', async () => {
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      await channel.sendImage(
+        'tg:100200300',
+        '/groups/test-group/output/chart.png',
+      );
+
+      expect(currentBot().api.sendPhoto).toHaveBeenCalledTimes(1);
+      const call = currentBot().api.sendPhoto.mock.calls[0];
+      expect(call[1].filename).toBe('chart.png');
+    });
+
+    it('sendAudio preserves basename and extension', async () => {
+      const opts = createTestOpts();
+      const channel = new TelegramChannel('test-token', opts);
+      await channel.connect();
+
+      await channel.sendAudio(
+        'tg:100200300',
+        '/groups/test-group/output/podcast.mp3',
+      );
+
+      expect(currentBot().api.sendVoice).toHaveBeenCalledTimes(1);
+      const call = currentBot().api.sendVoice.mock.calls[0];
+      expect(call[1].filename).toBe('podcast.mp3');
     });
   });
 });
