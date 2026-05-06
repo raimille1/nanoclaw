@@ -149,6 +149,9 @@ describe('WhatsAppChannel', () => {
   beforeEach(() => {
     fakeSocket = createFakeSocket();
     vi.mocked(getLastGroupSync).mockReturnValue(null);
+    // Default outbound humanize delay to 0 so tests don't wait up to 10s
+    // per send. Individual tests that exercise the delay override this.
+    vi.spyOn(Math, 'random').mockReturnValue(0);
   });
 
   afterEach(() => {
@@ -757,6 +760,50 @@ describe('WhatsAppChannel', () => {
 
       // Should not throw, message queued for retry
       // The queue should have the message
+    });
+
+    it('shows typing indicator and waits before sending (human cadence)', async () => {
+      // Override the global Math.random=0 so the delay clears the 200ms guard
+      vi.spyOn(Math, 'random').mockReturnValue(0.5); // → ~5000ms
+      vi.useFakeTimers({ shouldAdvanceTime: false });
+
+      try {
+        const opts = createTestOpts();
+        const channel = new WhatsAppChannel(opts);
+
+        // Connect using direct event triggering (connectChannel uses real
+        // setTimeout for microtask flushing which conflicts with fake timers).
+        const connectPromise = channel.connect();
+        await vi.advanceTimersByTimeAsync(0);
+        triggerConnection('open');
+        await connectPromise;
+
+        // Don't await — the delay won't fire without timer advance
+        const sendPromise = channel.sendMessage('test@g.us', 'Hi');
+
+        // Let the synchronous setup run (presence update is async but no real timer)
+        await vi.advanceTimersByTimeAsync(0);
+        expect(fakeSocket.sendPresenceUpdate).toHaveBeenCalledWith(
+          'composing',
+          'test@g.us',
+        );
+        // Message should NOT have been sent yet
+        expect(fakeSocket.sendMessage).not.toHaveBeenCalled();
+
+        // Fast-forward through the delay
+        await vi.advanceTimersByTimeAsync(5_000);
+        await sendPromise;
+
+        expect(fakeSocket.sendPresenceUpdate).toHaveBeenCalledWith(
+          'paused',
+          'test@g.us',
+        );
+        expect(fakeSocket.sendMessage).toHaveBeenCalledWith('test@g.us', {
+          text: 'Andy: Hi',
+        });
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('flushes multiple queued messages in order', async () => {

@@ -344,6 +344,28 @@ export class WhatsAppChannel implements Channel {
     });
   }
 
+  /**
+   * Wait a random 0–10s and show "typing…" while we wait. Mimics human cadence
+   * before a reply. WhatsApp's anti-abuse heuristics flag fresh linked devices
+   * that reply instantly to their first inbound message — this softens that
+   * signal. Cheap, best-effort: presence-update failures don't block the send.
+   */
+  private async humanizeDelay(jid: string): Promise<void> {
+    const ms = Math.floor(Math.random() * 10_000);
+    if (ms < 200) return; // too short to be worth a typing indicator
+    try {
+      await this.sock.sendPresenceUpdate('composing', jid);
+    } catch {
+      /* ignore — best effort */
+    }
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      await this.sock.sendPresenceUpdate('paused', jid);
+    } catch {
+      /* ignore */
+    }
+  }
+
   async sendMessage(jid: string, text: string): Promise<void> {
     // Prefix bot messages with assistant name so users know who's speaking.
     // On a shared number, prefix is also needed in DMs (including self-chat)
@@ -361,6 +383,7 @@ export class WhatsAppChannel implements Channel {
       );
       return;
     }
+    await this.humanizeDelay(jid);
     try {
       const sent = await this.sock.sendMessage(jid, { text: prefixed });
       // Cache for retry requests (recipient may ask us to re-encrypt)
