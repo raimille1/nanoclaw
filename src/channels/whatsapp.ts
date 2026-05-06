@@ -152,7 +152,19 @@ export class WhatsAppChannel implements Channel {
         exec(
           `osascript -e 'display notification "${msg}" with title "NanoClaw" sound name "Basso"'`,
         );
-        setTimeout(() => process.exit(1), 1000);
+        // Disconnect cleanly without exiting the host process — other channels
+        // (Telegram, Gmail) must keep working when WhatsApp can't authenticate.
+        this.connected = false;
+        try {
+          this.sock?.end(undefined);
+        } catch {
+          /* best effort */
+        }
+        // Resolve the pending connect() so the orchestrator continues startup.
+        if (this.pendingFirstOpen) {
+          this.pendingFirstOpen();
+          this.pendingFirstOpen = undefined;
+        }
       }
 
       if (connection === 'close') {
@@ -181,8 +193,17 @@ export class WhatsAppChannel implements Channel {
             }, 5000);
           });
         } else {
-          logger.info('Logged out. Run /setup to re-authenticate.');
-          process.exit(0);
+          // Logged out by WhatsApp (401) or auth invalidated. Stop trying to
+          // reconnect, but DO NOT exit the host process — other channels
+          // (Telegram, Gmail, scheduler, etc.) must keep running.
+          logger.error(
+            'WhatsApp logged out. Channel disabled until re-authentication. Run /add-whatsapp to re-pair.',
+          );
+          // Resolve any still-pending connect() so first-startup callers move on.
+          if (this.pendingFirstOpen) {
+            this.pendingFirstOpen();
+            this.pendingFirstOpen = undefined;
+          }
         }
       } else if (connection === 'open') {
         this.connected = true;
