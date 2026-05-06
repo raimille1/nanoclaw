@@ -105,6 +105,10 @@ const onecli = new OneCLI({ url: ONECLI_URL });
 
 function ensureOneCLIAgent(jid: string, group: RegisteredGroup): void {
   if (group.isMain) return;
+  // Subscription-auth groups bypass OneCLI entirely (their container talks
+  // directly to api.anthropic.com via mounted OAuth creds), so no agent record
+  // is needed. Skip to avoid creating dead OneCLI agents.
+  if (group.containerConfig?.useSubscriptionAuth) return;
   const identifier = group.folder.toLowerCase().replace(/_/g, '-');
   onecli.ensureAgent({ name: group.name, identifier }).then(
     (res) => {

@@ -709,8 +709,14 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  // Credentials are injected by the host's credential proxy via ANTHROPIC_BASE_URL.
-  // No real secrets exist in the container environment.
+  // Credentials reach the container via one of two paths, depending on the
+  // group's containerConfig:
+  //   - Default: the host's OneCLI proxy intercepts api.anthropic.com and
+  //     injects credentials. The container env has only ANTHROPIC_BASE_URL.
+  //   - useSubscriptionAuth: the container reads a Claude Code OAuth file at
+  //     /home/node/.claude/.credentials.json (mounted from the host's
+  //     per-group session dir) and talks to api.anthropic.com directly.
+  // In both cases, no API keys are passed via process.env.
   const sdkEnv: Record<string, string | undefined> = {
     ...process.env,
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: '165000',

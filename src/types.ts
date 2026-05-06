@@ -32,6 +32,17 @@ export interface ContainerConfig {
   timeout?: number; // Default: 300000 (5 minutes)
   dockerAccess?: boolean; // Mount Docker socket for Docker-in-Docker capability. Grants root-equivalent host access — opt in only for trusted groups.
   model?: string; // Claude model to use (e.g. 'claude-opus-4-7', 'claude-sonnet-4-6')
+  // When true: drop the /workspace/global mount and all host credential mounts/env
+  // (Gmail, AWS, Google service account, FAL/OPENAI/REPLICATE/GITHUB host tokens).
+  // Combine with a OneCLI agent in `selective` mode for end-to-end isolation.
+  isolated?: boolean;
+  // When true: skip the OneCLI proxy entirely for this group. The container
+  // talks directly to api.anthropic.com using a Claude Code OAuth credentials
+  // file at data/sessions/{folder}/.claude/.credentials.json (already mounted
+  // read-write at /home/node/.claude/). Token refresh happens in-container and
+  // writes back to the host. Use to bind a group to a specific Claude Code
+  // subscription instead of the proxy-injected default key.
+  useSubscriptionAuth?: boolean;
 }
 
 export interface RegisteredGroup {

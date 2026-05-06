@@ -59,10 +59,14 @@ vi.mock('./container-runtime.js', () => ({
   stopContainer: vi.fn(),
 }));
 
-// Mock OneCLI SDK
+// Mock OneCLI SDK. Use vi.hoisted so the spy is available inside the mock
+// factory (vi.mock is itself hoisted above top-level statements).
+const { onecliApplyContainerConfig } = vi.hoisted(() => ({
+  onecliApplyContainerConfig: vi.fn().mockResolvedValue(true),
+}));
 vi.mock('@onecli-sh/sdk', () => ({
   OneCLI: class {
-    applyContainerConfig = vi.fn().mockResolvedValue(true);
+    applyContainerConfig = onecliApplyContainerConfig;
     createAgent = vi.fn().mockResolvedValue({ id: 'test' });
     ensureAgent = vi
       .fn()
@@ -301,6 +305,109 @@ describe('container-runner timeout behavior', () => {
       if (prevAwsSk !== undefined)
         process.env.AWS_SECRET_ACCESS_KEY = prevAwsSk;
     }
+  });
+
+  it('isolated groups skip host-token env injection (FAL/OPENAI/etc)', async () => {
+    const prev = {
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      FAL_KEY: process.env.FAL_KEY,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      REPLICATE_API_TOKEN: process.env.REPLICATE_API_TOKEN,
+      AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID,
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+    };
+    process.env.OPENAI_API_KEY = 'sk-must-not-leak-into-isolated';
+    process.env.FAL_KEY = 'fal-must-not-leak';
+    process.env.GITHUB_TOKEN = 'ghp-must-not-leak';
+    delete process.env.AWS_ACCESS_KEY_ID;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+
+    try {
+      const spawnMock = vi.mocked(childProcess.spawn);
+      spawnMock.mockClear();
+
+      const isolatedGroup: RegisteredGroup = {
+        ...testGroup,
+        folder: 'wa-isolated',
+        containerConfig: { isolated: true },
+      };
+
+      const resultPromise = runContainerAgent(
+        isolatedGroup,
+        { ...testInput, groupFolder: 'wa-isolated' },
+        () => {},
+        vi.fn(async () => {}),
+      );
+
+      emitOutputMarker(fakeProc, { status: 'success', result: 'ok' });
+      await vi.advanceTimersByTimeAsync(10);
+      fakeProc.emit('close', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      await resultPromise;
+
+      // Isolated groups must not pull host tokens. Without any tokens being
+      // passed, --env-file should not even be present (no secrets to write).
+      const spawnArgs = spawnMock.mock.calls[0][1] as string[];
+      expect(spawnArgs).not.toContain('--env-file');
+      // Defense in depth: assert the host secrets aren't smuggled inline either.
+      const joined = spawnArgs.join(' ');
+      expect(joined).not.toContain('sk-must-not-leak-into-isolated');
+      expect(joined).not.toContain('fal-must-not-leak');
+      expect(joined).not.toContain('ghp-must-not-leak');
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('useSubscriptionAuth groups bypass the OneCLI proxy', async () => {
+    const spawnMock = vi.mocked(childProcess.spawn);
+    spawnMock.mockClear();
+    onecliApplyContainerConfig.mockClear();
+
+    const subAuthGroup: RegisteredGroup = {
+      ...testGroup,
+      folder: 'wa-subauth',
+      containerConfig: { useSubscriptionAuth: true },
+    };
+
+    const resultPromise = runContainerAgent(
+      subAuthGroup,
+      { ...testInput, groupFolder: 'wa-subauth' },
+      () => {},
+      vi.fn(async () => {}),
+    );
+
+    emitOutputMarker(fakeProc, { status: 'success', result: 'ok' });
+    await vi.advanceTimersByTimeAsync(10);
+    fakeProc.emit('close', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    await resultPromise;
+
+    expect(onecliApplyContainerConfig).not.toHaveBeenCalled();
+  });
+
+  it('default groups still call OneCLI proxy (regression check)', async () => {
+    const spawnMock = vi.mocked(childProcess.spawn);
+    spawnMock.mockClear();
+    onecliApplyContainerConfig.mockClear();
+
+    const resultPromise = runContainerAgent(
+      testGroup,
+      testInput,
+      () => {},
+      vi.fn(async () => {}),
+    );
+
+    emitOutputMarker(fakeProc, { status: 'success', result: 'ok' });
+    await vi.advanceTimersByTimeAsync(10);
+    fakeProc.emit('close', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    await resultPromise;
+
+    expect(onecliApplyContainerConfig).toHaveBeenCalledTimes(1);
   });
 
   it('normal exit after output resolves as success', async () => {

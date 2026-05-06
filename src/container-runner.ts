@@ -144,15 +144,18 @@ function buildVolumeMounts(
       readonly: false,
     });
 
-    // Global memory directory (read-only for non-main)
-    // Only directory mounts are supported, not file mounts
-    const globalDir = path.join(GROUPS_DIR, 'global');
-    if (fs.existsSync(globalDir)) {
-      mounts.push({
-        hostPath: globalDir,
-        containerPath: '/workspace/global',
-        readonly: true,
-      });
+    // Global memory directory (read-only for non-main).
+    // Skipped for `isolated` groups so they don't inherit the shared persona,
+    // second-brain references, or any cross-group context.
+    if (!group.containerConfig?.isolated) {
+      const globalDir = path.join(GROUPS_DIR, 'global');
+      if (fs.existsSync(globalDir)) {
+        mounts.push({
+          hostPath: globalDir,
+          containerPath: '/workspace/global',
+          readonly: true,
+        });
+      }
     }
   }
 
@@ -208,34 +211,37 @@ function buildVolumeMounts(
 
   // AWS credentials directory (for test-environment skill — EC2 lifecycle)
   // Mount ~/.aws if it exists (static credentials / config).
+  // Skipped for `isolated` groups.
   const homeDir = os.homedir();
-  const awsDir = path.join(homeDir, '.aws');
-  if (fs.existsSync(awsDir)) {
-    mounts.push({
-      hostPath: awsDir,
-      containerPath: '/home/node/.aws',
-      readonly: true,
-    });
-  }
+  if (!group.containerConfig?.isolated) {
+    const awsDir = path.join(homeDir, '.aws');
+    if (fs.existsSync(awsDir)) {
+      mounts.push({
+        hostPath: awsDir,
+        containerPath: '/home/node/.aws',
+        readonly: true,
+      });
+    }
 
-  // Gmail credentials directory (for Gmail MCP inside the container)
-  const gmailDir = path.join(homeDir, '.gmail-mcp');
-  if (fs.existsSync(gmailDir)) {
-    mounts.push({
-      hostPath: gmailDir,
-      containerPath: '/home/node/.gmail-mcp',
-      readonly: false, // MCP may need to refresh OAuth tokens
-    });
-  }
+    // Gmail credentials directory (for Gmail MCP inside the container)
+    const gmailDir = path.join(homeDir, '.gmail-mcp');
+    if (fs.existsSync(gmailDir)) {
+      mounts.push({
+        hostPath: gmailDir,
+        containerPath: '/home/node/.gmail-mcp',
+        readonly: false, // MCP may need to refresh OAuth tokens
+      });
+    }
 
-  // Google service account credentials (for Google Sheets Python scripts inside the container)
-  const googleSaDir = path.join(homeDir, '.google-service-account');
-  if (fs.existsSync(googleSaDir)) {
-    mounts.push({
-      hostPath: googleSaDir,
-      containerPath: '/home/node/.google-service-account',
-      readonly: true,
-    });
+    // Google service account credentials (for Google Sheets Python scripts inside the container)
+    const googleSaDir = path.join(homeDir, '.google-service-account');
+    if (fs.existsSync(googleSaDir)) {
+      mounts.push({
+        hostPath: googleSaDir,
+        containerPath: '/home/node/.google-service-account',
+        readonly: true,
+      });
+    }
   }
 
   // Per-group IPC namespace: each group gets its own IPC directory
@@ -315,12 +321,19 @@ function buildVolumeMounts(
   return mounts;
 }
 
+interface ContainerArgsOptions {
+  agentIdentifier?: string;
+  dockerAccess?: boolean;
+  isolated?: boolean;
+  useSubscriptionAuth?: boolean;
+}
+
 async function buildContainerArgs(
   mounts: VolumeMount[],
   containerName: string,
-  agentIdentifier?: string,
-  dockerAccess?: boolean,
+  opts: ContainerArgsOptions = {},
 ): Promise<{ args: string[]; envFilePath?: string }> {
+  const { agentIdentifier, dockerAccess, isolated, useSubscriptionAuth } = opts;
   const args: string[] = ['run', '-i', '--rm', '--name', containerName];
 
   // Pass host timezone so container's local time matches the user's
@@ -328,16 +341,27 @@ async function buildContainerArgs(
 
   // OneCLI gateway handles credential injection — containers never see real secrets.
   // The gateway intercepts HTTPS traffic and injects API keys or OAuth tokens.
-  const onecliApplied = await onecli.applyContainerConfig(args, {
-    addHostMapping: false, // Nanoclaw already handles host gateway
-    agent: agentIdentifier,
-  });
-  if (onecliApplied) {
-    logger.info({ containerName }, 'OneCLI gateway config applied');
+  // Skipped for `useSubscriptionAuth` groups, which bind to a specific Claude
+  // Code subscription via a per-group OAuth credentials file mounted at
+  // /home/node/.claude/.credentials.json. Those containers talk directly to
+  // api.anthropic.com without the proxy.
+  if (!useSubscriptionAuth) {
+    const onecliApplied = await onecli.applyContainerConfig(args, {
+      addHostMapping: false, // Nanoclaw already handles host gateway
+      agent: agentIdentifier,
+    });
+    if (onecliApplied) {
+      logger.info({ containerName }, 'OneCLI gateway config applied');
+    } else {
+      logger.warn(
+        { containerName },
+        'OneCLI gateway not reachable — container will have no credentials',
+      );
+    }
   } else {
-    logger.warn(
-      { containerName },
-      'OneCLI gateway not reachable — container will have no credentials',
+    logger.info(
+      { containerName, agentIdentifier },
+      'Skipping OneCLI proxy — group uses Claude Code subscription auth',
     );
   }
 
@@ -350,67 +374,73 @@ async function buildContainerArgs(
   // Instance profile credentials come from IMDS, which isn't reachable from
   // containers on bridge networking, so we fetch them on the host and pass
   // them via --env-file. Falls back to static env vars if IMDS is unavailable.
-  if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
-    secretEnv.AWS_ACCESS_KEY_ID = process.env.AWS_ACCESS_KEY_ID;
-    secretEnv.AWS_SECRET_ACCESS_KEY = process.env.AWS_SECRET_ACCESS_KEY;
-    if (process.env.AWS_SESSION_TOKEN) {
-      secretEnv.AWS_SESSION_TOKEN = process.env.AWS_SESSION_TOKEN;
-    }
-    if (process.env.AWS_DEFAULT_REGION) {
-      secretEnv.AWS_DEFAULT_REGION = process.env.AWS_DEFAULT_REGION;
-    }
-  } else {
-    // Try IMDS instance profile credentials
-    try {
-      const { execSync } = await import('child_process');
-      const imdsToken = execSync(
-        'curl -sf -m 2 -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300"',
-        { encoding: 'utf8' },
-      ).trim();
-      if (imdsToken) {
-        const curlH = `curl -sf -m 2 -H "X-aws-ec2-metadata-token: ${imdsToken}"`;
-        const region = execSync(
-          `${curlH} http://169.254.169.254/latest/meta-data/placement/region`,
-          { encoding: 'utf8' },
-        ).trim();
-        const roleName = execSync(
-          `${curlH} http://169.254.169.254/latest/meta-data/iam/security-credentials/`,
-          { encoding: 'utf8' },
-        ).trim();
-        if (roleName) {
-          const creds = JSON.parse(
-            execSync(
-              `${curlH} http://169.254.169.254/latest/meta-data/iam/security-credentials/${roleName}`,
-              { encoding: 'utf8' },
-            ),
-          );
-          secretEnv.AWS_ACCESS_KEY_ID = creds.AccessKeyId;
-          secretEnv.AWS_SECRET_ACCESS_KEY = creds.SecretAccessKey;
-          secretEnv.AWS_SESSION_TOKEN = creds.Token;
-          secretEnv.AWS_DEFAULT_REGION = region;
-          logger.info(
-            { containerName, role: roleName },
-            'Injected AWS instance profile credentials',
-          );
-        }
+  // Skipped for `isolated` groups so they cannot reach AWS at all.
+  if (!isolated) {
+    if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
+      secretEnv.AWS_ACCESS_KEY_ID = process.env.AWS_ACCESS_KEY_ID;
+      secretEnv.AWS_SECRET_ACCESS_KEY = process.env.AWS_SECRET_ACCESS_KEY;
+      if (process.env.AWS_SESSION_TOKEN) {
+        secretEnv.AWS_SESSION_TOKEN = process.env.AWS_SESSION_TOKEN;
       }
-    } catch {
-      // No IMDS available — AWS skills will be unavailable
-      logger.debug(
-        { containerName },
-        'No AWS credentials available (no IMDS or env vars)',
-      );
+      if (process.env.AWS_DEFAULT_REGION) {
+        secretEnv.AWS_DEFAULT_REGION = process.env.AWS_DEFAULT_REGION;
+      }
+    } else {
+      // Try IMDS instance profile credentials
+      try {
+        const { execSync } = await import('child_process');
+        const imdsToken = execSync(
+          'curl -sf -m 2 -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300"',
+          { encoding: 'utf8' },
+        ).trim();
+        if (imdsToken) {
+          const curlH = `curl -sf -m 2 -H "X-aws-ec2-metadata-token: ${imdsToken}"`;
+          const region = execSync(
+            `${curlH} http://169.254.169.254/latest/meta-data/placement/region`,
+            { encoding: 'utf8' },
+          ).trim();
+          const roleName = execSync(
+            `${curlH} http://169.254.169.254/latest/meta-data/iam/security-credentials/`,
+            { encoding: 'utf8' },
+          ).trim();
+          if (roleName) {
+            const creds = JSON.parse(
+              execSync(
+                `${curlH} http://169.254.169.254/latest/meta-data/iam/security-credentials/${roleName}`,
+                { encoding: 'utf8' },
+              ),
+            );
+            secretEnv.AWS_ACCESS_KEY_ID = creds.AccessKeyId;
+            secretEnv.AWS_SECRET_ACCESS_KEY = creds.SecretAccessKey;
+            secretEnv.AWS_SESSION_TOKEN = creds.Token;
+            secretEnv.AWS_DEFAULT_REGION = region;
+            logger.info(
+              { containerName, role: roleName },
+              'Injected AWS instance profile credentials',
+            );
+          }
+        }
+      } catch {
+        // No IMDS available — AWS skills will be unavailable
+        logger.debug(
+          { containerName },
+          'No AWS credentials available (no IMDS or env vars)',
+        );
+      }
     }
   }
 
-  // Pass image API keys if configured on the host
-  for (const key of [
-    'FAL_KEY',
-    'OPENAI_API_KEY',
-    'REPLICATE_API_TOKEN',
-    'GITHUB_TOKEN',
-  ]) {
-    if (process.env[key]) secretEnv[key] = process.env[key]!;
+  // Pass image API keys if configured on the host. Skipped for `isolated` groups
+  // so they cannot reach FAL/OpenAI/Replicate/GitHub via host-side tokens.
+  if (!isolated) {
+    for (const key of [
+      'FAL_KEY',
+      'OPENAI_API_KEY',
+      'REPLICATE_API_TOKEN',
+      'GITHUB_TOKEN',
+    ]) {
+      if (process.env[key]) secretEnv[key] = process.env[key]!;
+    }
   }
 
   let envFilePath: string | undefined;
@@ -487,8 +517,12 @@ export async function runContainerAgent(
   const { args: containerArgs, envFilePath } = await buildContainerArgs(
     mounts,
     containerName,
-    agentIdentifier,
-    group.containerConfig?.dockerAccess === true,
+    {
+      agentIdentifier,
+      dockerAccess: group.containerConfig?.dockerAccess === true,
+      isolated: group.containerConfig?.isolated === true,
+      useSubscriptionAuth: group.containerConfig?.useSubscriptionAuth === true,
+    },
   );
 
   // Unlink the temp env-file once it's no longer needed. Docker reads it at
