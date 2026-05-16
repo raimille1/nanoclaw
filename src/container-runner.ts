@@ -30,6 +30,7 @@ import {
 } from './container-runtime.js';
 import { OneCLI } from '@onecli-sh/sdk';
 import { validateAdditionalMounts } from './mount-security.js';
+import { readGroupSecrets } from './group-secrets.js';
 import { RegisteredGroup } from './types.js';
 
 const onecli = new OneCLI({ url: ONECLI_URL });
@@ -384,8 +385,9 @@ async function buildContainerArgs(
   // Instance profile credentials come from IMDS, which isn't reachable from
   // containers on bridge networking, so we fetch them on the host and pass
   // them via --env-file. Falls back to static env vars if IMDS is unavailable.
-  // Skipped for `isolated` groups so they cannot reach AWS at all.
-  if (!isolated) {
+  // Skipped for `isolated` groups (no AWS at all) and `scopedSecrets`
+  // groups (AWS comes only from their own scoped file, below).
+  if (!isolated && !scopedSecrets) {
     if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
       secretEnv.AWS_ACCESS_KEY_ID = process.env.AWS_ACCESS_KEY_ID;
       secretEnv.AWS_SECRET_ACCESS_KEY = process.env.AWS_SECRET_ACCESS_KEY;
@@ -440,9 +442,10 @@ async function buildContainerArgs(
     }
   }
 
-  // Pass image API keys if configured on the host. Skipped for `isolated` groups
-  // so they cannot reach FAL/OpenAI/Replicate/GitHub via host-side tokens.
-  if (!isolated) {
+  // Pass image API keys if configured on the host. Skipped for `isolated`
+  // groups and `scopedSecrets` groups (those get GH/etc only from their
+  // own scoped file).
+  if (!isolated && !scopedSecrets) {
     for (const key of [
       'FAL_KEY',
       'OPENAI_API_KEY',
@@ -450,6 +453,26 @@ async function buildContainerArgs(
       'GITHUB_TOKEN',
     ]) {
       if (process.env[key]) secretEnv[key] = process.env[key]!;
+    }
+  }
+
+  // Scoped-secrets groups: inject ONLY the merged per-group secrets
+  // (_shared.env then <folder>.env). This is the sole credential source
+  // for these groups — host-wide bleed is suppressed above.
+  if (scopedSecrets && groupFolder) {
+    const scoped = readGroupSecrets(groupFolder);
+    const keyCount = Object.keys(scoped).length;
+    if (keyCount === 0) {
+      logger.warn(
+        { containerName, groupFolder },
+        'scopedSecrets enabled but no secrets found for group',
+      );
+    } else {
+      Object.assign(secretEnv, scoped);
+      logger.info(
+        { containerName, groupFolder, keyCount },
+        'Injected per-group scoped secrets',
+      );
     }
   }
 

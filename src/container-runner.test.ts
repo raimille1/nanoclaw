@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
+import fs from 'fs';
 
 // Sentinel markers must match container-runner.ts
 const OUTPUT_START_MARKER = '---NANOCLAW_OUTPUT_START---';
@@ -49,6 +50,14 @@ vi.mock('fs', async () => {
 // Mock mount-security
 vi.mock('./mount-security.js', () => ({
   validateAdditionalMounts: vi.fn(() => []),
+}));
+
+// Mock group-secrets so scoped-secrets behavior is controllable.
+const { readGroupSecretsMock } = vi.hoisted(() => ({
+  readGroupSecretsMock: vi.fn((_folder: string) => ({}) as Record<string, string>),
+}));
+vi.mock('./group-secrets.js', () => ({
+  readGroupSecrets: readGroupSecretsMock,
 }));
 
 // Mock container-runtime
@@ -359,6 +368,75 @@ describe('container-runner timeout behavior', () => {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
+    }
+  });
+
+  it('scopedSecrets groups inject merged scoped secrets and skip host-wide creds', async () => {
+    const prev = {
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID,
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+    };
+    process.env.OPENAI_API_KEY = 'sk-host-must-not-leak';
+    process.env.GITHUB_TOKEN = 'ghp-host-must-not-leak';
+    process.env.AWS_ACCESS_KEY_ID = 'AKIA-HOST-MUST-NOT-LEAK';
+    process.env.AWS_SECRET_ACCESS_KEY = 'host-secret-must-not-leak';
+
+    readGroupSecretsMock.mockReturnValue({
+      AWS_ACCESS_KEY_ID: 'AKIA-SCOPED-KWARA',
+      AWS_SECRET_ACCESS_KEY: 'scoped-kwara-secret',
+      VERCEL_TOKEN: 'vt-shared',
+    });
+
+    try {
+      const spawnMock = vi.mocked(childProcess.spawn);
+      spawnMock.mockClear();
+      const writeMock = vi.mocked(fs.writeFileSync);
+      writeMock.mockClear();
+
+      const scopedGroup: RegisteredGroup = {
+        ...testGroup,
+        folder: 'telegram_kwara_coding',
+        containerConfig: { scopedSecrets: true },
+      };
+
+      const resultPromise = runContainerAgent(
+        scopedGroup,
+        { ...testInput, groupFolder: 'telegram_kwara_coding' },
+        () => {},
+        vi.fn(async () => {}),
+      );
+
+      emitOutputMarker(fakeProc, { status: 'success', result: 'ok' });
+      await vi.advanceTimersByTimeAsync(10);
+      fakeProc.emit('close', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      await resultPromise;
+
+      expect(readGroupSecretsMock).toHaveBeenCalledWith('telegram_kwara_coding');
+
+      const spawnArgs = spawnMock.mock.calls[0][1] as string[];
+      expect(spawnArgs).toContain('--env-file');
+
+      const envWrite = writeMock.mock.calls.find(
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('nanoclaw-env-'),
+      );
+      expect(envWrite).toBeTruthy();
+      const body = envWrite![1] as string;
+
+      expect(body).toContain('AWS_ACCESS_KEY_ID=AKIA-SCOPED-KWARA');
+      expect(body).toContain('VERCEL_TOKEN=vt-shared');
+      expect(body).not.toContain('AKIA-HOST-MUST-NOT-LEAK');
+      expect(body).not.toContain('ghp-host-must-not-leak');
+      expect(body).not.toContain('sk-host-must-not-leak');
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      readGroupSecretsMock.mockReset();
+      readGroupSecretsMock.mockReturnValue({});
     }
   });
 
