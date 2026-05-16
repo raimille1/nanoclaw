@@ -6,8 +6,8 @@ import { logger } from './logger.js';
 /**
  * Parse a dotenv-style file. Ignores blank lines and `#` comments, trims
  * keys/values, strips one layer of matching surrounding quotes. Missing
- * file → {} (debug). Other read errors → {} (warn). Never touches
- * process.env so secrets don't leak to child processes.
+ * file (ENOENT) → {} silently. Other read errors → {} (logged warn). Never
+ * touches process.env so secrets don't leak to child processes.
  */
 function parseEnvFile(filePath: string): Record<string, string> {
   let content: string;
@@ -35,7 +35,7 @@ function parseEnvFile(filePath: string): Record<string, string> {
     ) {
       value = value.slice(1, -1);
     }
-    result[key] = value;
+    if (value) result[key] = value;
   }
   return result;
 }

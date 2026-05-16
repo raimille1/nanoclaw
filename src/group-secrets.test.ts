@@ -41,6 +41,21 @@ describe('readGroupSecrets', () => {
     });
   });
 
+  it('skips keys with empty values', () => {
+    fs.writeFileSync(
+      path.join(dir, 'telegram_kwara_coding.env'),
+      'EMPTY_KEY=\nREAL_KEY=abc\n',
+    );
+    expect(readGroupSecrets('telegram_kwara_coding', dir)).toEqual({
+      REAL_KEY: 'abc',
+    });
+  });
+
+  it('does not strip a lone quote character', () => {
+    fs.writeFileSync(path.join(dir, 'telegram_kwara_coding.env'), 'X="\n');
+    expect(readGroupSecrets('telegram_kwara_coding', dir)).toEqual({ X: '"' });
+  });
+
   it('merges _shared.env then folder file, folder wins on conflict', () => {
     fs.writeFileSync(
       path.join(dir, '_shared.env'),
@@ -58,7 +73,10 @@ describe('readGroupSecrets', () => {
   });
 
   it('returns shared-only when folder file is absent', () => {
-    fs.writeFileSync(path.join(dir, '_shared.env'), 'VERCEL_TOKEN=only-shared\n');
+    fs.writeFileSync(
+      path.join(dir, '_shared.env'),
+      'VERCEL_TOKEN=only-shared\n',
+    );
     expect(readGroupSecrets('telegram_nexus_coding', dir)).toEqual({
       VERCEL_TOKEN: 'only-shared',
     });
