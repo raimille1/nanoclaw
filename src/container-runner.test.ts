@@ -54,7 +54,9 @@ vi.mock('./mount-security.js', () => ({
 
 // Mock group-secrets so scoped-secrets behavior is controllable.
 const { readGroupSecretsMock } = vi.hoisted(() => ({
-  readGroupSecretsMock: vi.fn((_folder: string) => ({}) as Record<string, string>),
+  readGroupSecretsMock: vi.fn(
+    (_folder: string) => ({}) as Record<string, string>,
+  ),
 }));
 vi.mock('./group-secrets.js', () => ({
   readGroupSecrets: readGroupSecretsMock,
@@ -389,6 +391,18 @@ describe('container-runner timeout behavior', () => {
       VERCEL_TOKEN: 'vt-shared',
     });
 
+    // Make existsSync return true for credential dirs so that WITHOUT Fix 1
+    // those dirs would be mounted (causing the assertions below to FAIL).
+    // After Fix 1 the guard skips them even when existsSync returns true.
+    // Declared before the try block so it's accessible in the finally block.
+    const existsSpy = vi
+      .mocked(fs.existsSync)
+      .mockImplementation((p: fs.PathLike) =>
+        String(p).includes('.aws') ||
+        String(p).includes('.gmail-mcp') ||
+        String(p).includes('google-service-account'),
+      );
+
     try {
       const spawnMock = vi.mocked(childProcess.spawn);
       spawnMock.mockClear();
@@ -414,13 +428,17 @@ describe('container-runner timeout behavior', () => {
       await vi.advanceTimersByTimeAsync(10);
       await resultPromise;
 
-      expect(readGroupSecretsMock).toHaveBeenCalledWith('telegram_kwara_coding');
+      expect(readGroupSecretsMock).toHaveBeenCalledWith(
+        'telegram_kwara_coding',
+      );
 
       const spawnArgs = spawnMock.mock.calls[0][1] as string[];
       expect(spawnArgs).toContain('--env-file');
 
       const envWrite = writeMock.mock.calls.find(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('nanoclaw-env-'),
+        (c) =>
+          typeof c[0] === 'string' &&
+          (c[0] as string).includes('nanoclaw-env-'),
       );
       expect(envWrite).toBeTruthy();
       const body = envWrite![1] as string;
@@ -430,6 +448,13 @@ describe('container-runner timeout behavior', () => {
       expect(body).not.toContain('AKIA-HOST-MUST-NOT-LEAK');
       expect(body).not.toContain('ghp-host-must-not-leak');
       expect(body).not.toContain('sk-host-must-not-leak');
+
+      // The host ~/.aws / gmail / google credential dirs must NOT be
+      // bind-mounted into a scopedSecrets container (filesystem leak).
+      const argsJoined = spawnArgs.join(' ');
+      expect(argsJoined).not.toContain('/home/node/.aws');
+      expect(argsJoined).not.toContain('.gmail-mcp');
+      expect(argsJoined).not.toContain('google-service-account');
     } finally {
       for (const [k, v] of Object.entries(prev)) {
         if (v === undefined) delete process.env[k];
@@ -437,6 +462,8 @@ describe('container-runner timeout behavior', () => {
       }
       readGroupSecretsMock.mockReset();
       readGroupSecretsMock.mockReturnValue({});
+      // Restore existsSync to the file-level default (returns false).
+      existsSpy.mockReturnValue(false);
     }
   });
 

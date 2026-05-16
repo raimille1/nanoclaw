@@ -213,9 +213,9 @@ function buildVolumeMounts(
 
   // AWS credentials directory (for test-environment skill — EC2 lifecycle)
   // Mount ~/.aws if it exists (static credentials / config).
-  // Skipped for `isolated` groups.
+  // Skipped for `isolated` and `scopedSecrets` groups.
   const homeDir = os.homedir();
-  if (!group.containerConfig?.isolated) {
+  if (!group.containerConfig?.isolated && !group.containerConfig?.scopedSecrets) {
     const awsDir = path.join(homeDir, '.aws');
     if (fs.existsSync(awsDir)) {
       mounts.push({
@@ -226,6 +226,7 @@ function buildVolumeMounts(
     }
 
     // Gmail credentials directory (for Gmail MCP inside the container)
+    // Skipped for `isolated` and `scopedSecrets` groups.
     const gmailDir = path.join(homeDir, '.gmail-mcp');
     if (fs.existsSync(gmailDir)) {
       mounts.push({
@@ -236,6 +237,7 @@ function buildVolumeMounts(
     }
 
     // Google service account credentials (for Google Sheets Python scripts inside the container)
+    // Skipped for `isolated` and `scopedSecrets` groups.
     const googleSaDir = path.join(homeDir, '.google-service-account');
     if (fs.existsSync(googleSaDir)) {
       mounts.push({
@@ -459,20 +461,27 @@ async function buildContainerArgs(
   // Scoped-secrets groups: inject ONLY the merged per-group secrets
   // (_shared.env then <folder>.env). This is the sole credential source
   // for these groups — host-wide bleed is suppressed above.
-  if (scopedSecrets && groupFolder) {
-    const scoped = readGroupSecrets(groupFolder);
-    const keyCount = Object.keys(scoped).length;
-    if (keyCount === 0) {
+  if (scopedSecrets) {
+    if (!groupFolder) {
       logger.warn(
-        { containerName, groupFolder },
-        'scopedSecrets enabled but no secrets found for group',
+        { containerName },
+        'scopedSecrets enabled but groupFolder missing — no scoped creds injected',
       );
     } else {
-      Object.assign(secretEnv, scoped);
-      logger.info(
-        { containerName, groupFolder, keyCount },
-        'Injected per-group scoped secrets',
-      );
+      const scoped = readGroupSecrets(groupFolder);
+      const keyCount = Object.keys(scoped).length;
+      if (keyCount === 0) {
+        logger.warn(
+          { containerName, groupFolder },
+          'scopedSecrets enabled but no secrets found for group',
+        );
+      } else {
+        Object.assign(secretEnv, scoped);
+        logger.info(
+          { containerName, groupFolder, keyCount },
+          'Injected per-group scoped secrets',
+        );
+      }
     }
   }
 
