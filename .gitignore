@@ -13,10 +13,19 @@ logs/
 groups/*
 !groups/main/
 !groups/global/
+!groups/telegram_kwara_coding/
+!groups/telegram_nexus_coding/
+!groups/telegram_leilao_coding/
 groups/main/*
 groups/global/*
+groups/telegram_kwara_coding/*
+groups/telegram_nexus_coding/*
+groups/telegram_leilao_coding/*
 !groups/main/CLAUDE.md
 !groups/global/CLAUDE.md
+!groups/telegram_kwara_coding/CLAUDE.md
+!groups/telegram_nexus_coding/CLAUDE.md
+!groups/telegram_leilao_coding/CLAUDE.md
 
 # Secrets
 *.keys.json
