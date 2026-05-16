@@ -87,14 +87,16 @@ JID prefixes: `tg:` (Telegram), `gmail:` (Gmail), `wa:` (WhatsApp), `dc:` (Disco
 
 ## Media Capabilities
 
-| Direction | Type | Telegram | Gmail |
-|-----------|------|----------|-------|
-| Inbound | Image | Resize + vision (sharp) | - |
-| Inbound | Audio | Whisper transcription | - |
-| Inbound | PDF | pdftotext extraction | - |
-| Outbound | Image | `sendPhoto` | - |
-| Outbound | Audio | `sendVoice` | MIME attachment |
-| Outbound | Document | `sendDocument` | MIME attachment |
+| Direction | Type | Telegram | Gmail | WhatsApp |
+|-----------|------|----------|-------|----------|
+| Inbound | Image | Resize + vision (sharp) | - | Resize + vision (sharp) |
+| Inbound | Audio | Whisper transcription | - | Whisper transcription |
+| Inbound | Video | Transcript + 8 frames (50MB cap) | - | Transcript + 8 frames (50MB cap) |
+| Inbound | PDF | pdftotext extraction | - | pdftotext extraction |
+| Inbound | Sticker | Emoji placeholder | - | `[Sticker]` placeholder |
+| Outbound | Image | `sendPhoto` | - | - |
+| Outbound | Audio | `sendVoice` | MIME attachment | - |
+| Outbound | Document | `sendDocument` | MIME attachment | - |
 
 Container agents use MCP tools: `send_message`, `send_image`, `send_audio`, `send_document`.
 
@@ -125,6 +127,7 @@ API keys, OAuth tokens, and auth credentials are managed by the OneCLI gateway (
 Host-side configs (never mounted into containers):
 - `~/.config/nanoclaw/mount-allowlist.json` — mount security
 - `~/.config/nanoclaw/sender-allowlist.json` — sender access control
+- `~/.config/nanoclaw/group-secrets/` — per-group scoped creds (`_shared.env` + `<folder>.env`); for groups with `containerConfig.scopedSecrets: true`, replaces host-wide AWS/GH/image-key env injection AND suppresses the host `~/.aws` / `~/.gmail-mcp` / `~/.google-service-account` directory mounts (OneCLI Anthropic auth unaffected)
 - `~/.gmail-mcp/` — Gmail OAuth credentials
 
 ## Skills

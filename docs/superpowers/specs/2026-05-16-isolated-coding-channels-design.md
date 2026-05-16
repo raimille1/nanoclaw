@@ -92,11 +92,12 @@ the spawning group:
    `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`/
    `AWS_DEFAULT_REGION` from host env or IMDS, and do not copy `GITHUB_TOKEN`,
    `FAL_KEY`, `OPENAI_API_KEY`, `REPLICATE_API_TOKEN`.
-2. Instead, read and merge, in this precedence (later wins):
+2. Also skip the host credential **directory** mounts (`~/.aws`, `~/.gmail-mcp`, `~/.google-service-account`) for that group in `buildVolumeMounts` — env-var suppression alone is insufficient because AWS SDK/CLI prefer `~/.aws/credentials`. The `/workspace/global` persona mount is NOT affected (it is not a credential).
+3. Instead, read and merge, in this precedence (later wins):
    `_shared.env` → `<folder>.env`. Merge the result into the existing
    `secretEnv` map that is already written to the per-container mode-0600
    `--env-file` (no new injection path — reuse existing plumbing).
-3. **Fail-soft:** if `<folder>.env` is missing, log a warning and continue
+4. **Fail-soft:** if `<folder>.env` is missing, log a warning and continue
    (mirrors the existing "no AWS credentials available" path). Missing
    `_shared.env` is also a non-fatal warning.
 
@@ -225,11 +226,12 @@ abilities across all channels; always build+restart):
 | nexus borrowing kwara AWS broadens kwara's blast radius | nexus's `<folder>.env` contains kwara AWS keys scoped to EC2 launch only; document intent; consider a least-privilege EC2-only IAM identity when Raimundo provisions creds. |
 | `production` is the default branch — accidental pushes to a live business | CLAUDE.md template hard-states feature-branch-only + PR workflow; no automation pushes to `production`. |
 | Container image lacks vercel/railway CLIs | Added to Dockerfile in this work; rebuild enforced. |
+| Env-var suppression alone leaves host ~/.aws file mounted | scopedSecrets also drops the host credential directory mounts in buildVolumeMounts; covered by a container-runner regression test. |
 
 ## Acceptance criteria
 
 1. `scopedSecrets: true` group: container env contains only `_shared.env` +
-   `<folder>.env` values; no host-wide AWS/GH/image-key bleed.
+   `<folder>.env` values; no host-wide AWS/GH/image-key bleed. Host credential directory mounts (~/.aws, ~/.gmail-mcp, ~/.google-service-account) are also absent for scopedSecrets groups.
 2. `scopedSecrets` unset: behavior byte-for-byte unchanged (existing tests pass;
    kalendme and others unaffected).
 3. Each of the three channels can run a tier-1 check against its repo and a

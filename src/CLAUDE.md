@@ -14,6 +14,7 @@ Self-registering plugins. Each channel module calls `registerChannel()` on impor
 - **channels/index.ts** — Barrel import. Currently loads: Gmail, Telegram.
 - **channels/telegram.ts** — `TelegramChannel` class using grammy. JID prefix: `tg:`. Supports: text (4096 char split), images (`sendPhoto`), audio (`sendVoice`), documents (`sendDocument`). Inbound: handles text (with video-URL tagging via `extractVideoLinks`), photos (resize+vision), voice/audio (Whisper transcription), video/video_note/animation (transcript + 8 frames via `processVideo`; rejects >50MB before download), documents (PDF extraction), stickers, locations, contacts.
 - **channels/gmail.ts** — `GmailChannel` class using googleapis. JID prefix: `gmail:`. OAuth2 from `~/.gmail-mcp/`. Polls unread every 60s with exponential backoff. Sends replies as RFC 2822 email. Supports attachments via MIME multipart (audio, documents). Delivers to main group only.
+- **channels/whatsapp.ts** — `WhatsAppChannel` class using `@whiskeysockets/baileys`. JID prefix: `wa:` (or LID `@lid` / phone `@s.whatsapp.net` raw). Inbound: text (`conversation`, `extendedTextMessage`), images (download via `downloadMediaMessage` + `processImage`), audio/voice (Whisper via `processAudio`), video (`processVideo` with 50MB pre-check), documents (PDF/image/text via `processDocument` / `processImage` / `processTextFile`), stickers. Falls back to `[Image]` / `[Voice message]` / `[Document: name]` / `[Sticker]` placeholders if download or processing fails. Outbound: text only (no native image/audio/document send yet).
 
 **To add a new channel:** Create `channels/{name}.ts`, implement `Channel` interface, call `registerChannel()` at module scope, add import to `channels/index.ts`.
 
@@ -49,10 +50,14 @@ Self-registering plugins. Each channel module calls `registerChannel()` on impor
 ### Security
 - **sender-allowlist.ts** — Per-chat sender access control. Modes: `trigger` (all messages stored, only allowed senders trigger agent) and `drop` (non-allowed messages discarded). Config at `~/.config/nanoclaw/sender-allowlist.json`.
 - **mount-security.ts** — Validates `additionalMounts` in group configs against allowlist at `~/.config/nanoclaw/mount-allowlist.json`. Default blocked: .ssh, .gnupg, .aws, credentials, .env files.
+- **group-secrets.ts** — `readGroupSecrets(folder, dirOverride?)`: merges `~/.config/nanoclaw/group-secrets/_shared.env` then `<folder>.env` (folder wins). Tamper-proof (host-side, never mounted). Used by `container-runner.ts` when a group sets `containerConfig.scopedSecrets: true` — that group then receives ONLY these secrets; host-wide AWS/GITHUB_TOKEN/FAL/OPENAI/REPLICATE env injection AND the host `~/.aws` / `~/.gmail-mcp` / `~/.google-service-account` directory mounts are suppressed for it. OneCLI Anthropic auth and the `/workspace/global` persona mount are unaffected.
 - **group-folder.ts** — `isValidGroupFolder()`: prevents path traversal (no `.`, `/`, `\`). `resolveGroupFolderPath()`: resolves to absolute path within GROUPS_DIR.
 
 ### Gmail Authentication
 - **gmail-auth.ts** — Gmail OAuth token management. `ensureGmailTokensFresh()` proactively refreshes access tokens before container spawns. `gmailReauth()` runs full OAuth re-auth flow when refresh token expires: generates consent URL, starts temp HTTP callback server on port 18492, sends URL to user via main channel, exchanges code for new tokens. Called automatically from IPC `gmail_reauth` handler and pre-container spawn.
+
+### Subscription Auth
+- **subscription-auth.ts** — Pre-spawn refresh for groups with `useSubscriptionAuth: true` (which bypass OneCLI and bind to a Claude Code OAuth credentials file mounted into the container at `/home/node/.claude/.credentials.json`). The embedded Claude CLI only refreshes reactively after a 401 and can silently fail to persist; we proactively refresh against `platform.claude.com/v1/oauth/token` when the access token is within 5 min of expiry. Called from `runContainerAgent()`.
 
 ### Utilities
 - **config.ts** — All constants: `ASSISTANT_NAME`, `POLL_INTERVAL` (2s), `IPC_POLL_INTERVAL` (1s), `SCHEDULER_POLL_INTERVAL` (60s), `IDLE_TIMEOUT` (30min), `MAX_CONCURRENT_CONTAINERS` (5), `CONTAINER_IMAGE`, `TIMEZONE`, path constants.
