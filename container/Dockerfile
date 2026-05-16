@@ -56,6 +56,12 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o 
     && apt-get update && apt-get install -y gh \
     && rm -rf /var/lib/apt/lists/*
 
+# Install Vercel and Railway CLIs (scoped-secrets coding channels deploy
+# to Vercel; nexus deploys to Railway). Pinned for reproducible builds.
+RUN npm install -g vercel@39.2.2 @railway/cli@3.20.0 \
+    && vercel --version \
+    && railway --version
+
 # Set Chromium path for agent-browser
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
