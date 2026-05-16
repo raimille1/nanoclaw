@@ -21,6 +21,7 @@ import {
 import { ensureGmailTokensFresh } from './gmail-auth.js';
 import { resolveGroupFolderPath, resolveGroupIpcPath } from './group-folder.js';
 import { logger } from './logger.js';
+import { ensureSubscriptionAuthFresh } from './subscription-auth.js';
 import {
   CONTAINER_RUNTIME_BIN,
   hostGatewayArgs,
@@ -326,6 +327,8 @@ interface ContainerArgsOptions {
   dockerAccess?: boolean;
   isolated?: boolean;
   useSubscriptionAuth?: boolean;
+  scopedSecrets?: boolean;
+  groupFolder?: string;
 }
 
 async function buildContainerArgs(
@@ -333,7 +336,14 @@ async function buildContainerArgs(
   containerName: string,
   opts: ContainerArgsOptions = {},
 ): Promise<{ args: string[]; envFilePath?: string }> {
-  const { agentIdentifier, dockerAccess, isolated, useSubscriptionAuth } = opts;
+  const {
+    agentIdentifier,
+    dockerAccess,
+    isolated,
+    useSubscriptionAuth,
+    scopedSecrets,
+    groupFolder,
+  } = opts;
   const args: string[] = ['run', '-i', '--rm', '--name', containerName];
 
   // Pass host timezone so container's local time matches the user's
@@ -507,6 +517,14 @@ export async function runContainerAgent(
   // Pre-refresh Gmail tokens so the container starts with valid credentials
   await ensureGmailTokensFresh();
 
+  // Pre-refresh subscription-auth tokens for groups that bypass OneCLI.
+  // The embedded Claude CLI only refreshes reactively (after a 401) and
+  // can silently fail to persist the new token, so we proactively refresh
+  // here whenever the access token is within 5 minutes of expiry.
+  if (group.containerConfig?.useSubscriptionAuth === true) {
+    await ensureSubscriptionAuthFresh(group.folder);
+  }
+
   const mounts = buildVolumeMounts(group, input.isMain);
   const safeName = group.folder.replace(/[^a-zA-Z0-9-]/g, '-');
   const containerName = `nanoclaw-${safeName}-${Date.now()}`;
@@ -522,6 +540,8 @@ export async function runContainerAgent(
       dockerAccess: group.containerConfig?.dockerAccess === true,
       isolated: group.containerConfig?.isolated === true,
       useSubscriptionAuth: group.containerConfig?.useSubscriptionAuth === true,
+      scopedSecrets: group.containerConfig?.scopedSecrets === true,
+      groupFolder: group.folder,
     },
   );
 

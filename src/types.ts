@@ -43,6 +43,13 @@ export interface ContainerConfig {
   // writes back to the host. Use to bind a group to a specific Claude Code
   // subscription instead of the proxy-injected default key.
   useSubscriptionAuth?: boolean;
+  // When true: skip the legacy host-wide credential injection (AWS_*,
+  // GITHUB_TOKEN, FAL_KEY, OPENAI_API_KEY, REPLICATE_API_TOKEN) for this
+  // group and instead inject ONLY the merged per-group scoped secrets
+  // (~/.config/nanoclaw/group-secrets/_shared.env then <folder>.env).
+  // OneCLI (Anthropic auth) is unaffected. Used for isolated coding
+  // channels that must not share cloud accounts.
+  scopedSecrets?: boolean;
 }
 
 export interface RegisteredGroup {
