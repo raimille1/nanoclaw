@@ -41,6 +41,16 @@ export const SENDER_ALLOWLIST_PATH = path.join(
   'nanoclaw',
   'sender-allowlist.json',
 );
+// Per-group scoped secrets directory. Tamper-proof: stored outside the
+// project root and never mounted into any container. Each file is a
+// dotenv-style KEY=value list. `_shared.env` is merged into every
+// scoped-secrets group; `<folder>.env` overrides it for that group.
+export const GROUP_SECRETS_DIR = path.join(
+  HOME_DIR,
+  '.config',
+  'nanoclaw',
+  'group-secrets',
+);
 export const STORE_DIR = path.resolve(PROJECT_ROOT, 'store');
 export const GROUPS_DIR = path.resolve(PROJECT_ROOT, 'groups');
 export const DATA_DIR = path.resolve(PROJECT_ROOT, 'data');
